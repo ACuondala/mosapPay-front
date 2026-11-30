@@ -1,0 +1,176 @@
+import { AlertTriangle, CalendarClock, CheckCircle2, Loader2, Smartphone, XCircle } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import { formatKz } from "@/lib/numberFormat";
+import { cn } from "@/lib/utils";
+import type { EstadoPagamento, VendaDto } from "./api";
+import { EstadoVendaBadge } from "./EstadoVendaBadge";
+
+interface Props {
+  venda: VendaDto;
+  /** Pede o PIN da próxima parcela (valor sugerido pelo servidor). */
+  onPagar: () => void;
+  /** Cancelar só existe antes do 1.º pagamento. */
+  onCancelar?: () => void;
+  aProcessar?: boolean;
+  className?: string;
+}
+
+const ROTULO_PAGAMENTO: Record<EstadoPagamento, string> = {
+  pendente: "A enviar",
+  em_curso: "A aguardar PIN",
+  pago: "Pago",
+  falhado: "Não pago",
+};
+
+function diasAte(iso: string | null): number | null {
+  if (!iso) return null;
+  return Math.ceil((new Date(iso).getTime() - Date.now()) / 86_400_000);
+}
+
+/**
+ * Plano de pagamento parcelar: progresso, próxima parcela, transacções que
+ * restam hoje e histórico. As regras (50.000 Kz por transacção, 3 por dia,
+ * prazo de 7 dias) vêm do servidor; aqui só se mostram.
+ */
+export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, className }: Props) {
+  const { plano } = venda;
+  const limites = plano.limites_hoje;
+  const percentagem = venda.total > 0 ? Math.round((venda.pago / venda.total) * 100) : 0;
+  const dias = diasAte(venda.prazo);
+  const pagamentos = [...venda.pagamentos].reverse();
+  const podePagarHoje = plano.aceita_pagamentos && limites.restantes_hoje > 0 && !plano.pedido_em_curso;
+
+  return (
+    <section className={cn("space-y-4", className)} aria-label="Plano de pagamento">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <p className="text-xs text-muted-foreground">Venda {venda.codigo}</p>
+          <h3 className="text-base font-semibold">{venda.produtor.nome}</h3>
+          <p className="text-xs text-muted-foreground">{venda.produtor.codigo}</p>
+        </div>
+        <EstadoVendaBadge estado={venda.estado} />
+      </div>
+
+      {venda.estado === "em_atraso" && (
+        <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+          <p>
+            Venda em atraso. O produtor não pode fazer novas compras até pagar o que falta. Pode continuar a
+            pagar esta venda.
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-2">
+        <Progress value={percentagem} aria-label={`${percentagem}% pago`} />
+        <dl className="grid grid-cols-3 gap-2 text-sm tabular-nums">
+          <div>
+            <dt className="text-xs text-muted-foreground">Pago</dt>
+            <dd className="font-semibold">{formatKz(venda.pago)}</dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Em dívida</dt>
+            <dd className="font-semibold">{formatKz(venda.em_divida)}</dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Total</dt>
+            <dd className="font-semibold">{formatKz(venda.total)}</dd>
+          </div>
+        </dl>
+      </div>
+
+      {plano.aceita_pagamentos && (
+        <div className="space-y-3 rounded-md border p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span>
+              Transacções hoje:{" "}
+              <strong className="tabular-nums">
+                {limites.usadas_hoje} de {limites.max_transaccoes_dia}
+              </strong>
+            </span>
+            {dias !== null && (
+              <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                <CalendarClock className="h-3.5 w-3.5" />
+                {dias > 0 ? `Prazo: ${dias} dia${dias === 1 ? "" : "s"}` : "Prazo terminado"}
+              </span>
+            )}
+          </div>
+
+          {plano.pedido_em_curso ? (
+            <p className="flex items-center gap-2 text-sm">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              PIN de {formatKz(plano.pedido_em_curso.valor)} pedido ao produtor. A aguardar resposta…
+            </p>
+          ) : podePagarHoje ? (
+            <Button className="w-full" onClick={onPagar} disabled={aProcessar}>
+              {aProcessar ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Smartphone className="mr-2 h-4 w-4" />}
+              Pedir PIN da parcela {venda.parcelas_pagas + 1}: {formatKz(plano.proxima_parcela)}
+            </Button>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              O produtor já fez {limites.max_transaccoes_dia} transacções hoje. Pode continuar a pagar amanhã.
+            </p>
+          )}
+
+          <p className="text-xs text-muted-foreground">
+            Cada transacção vai até {formatKz(limites.max_por_transaccao)}.
+            {!venda.produtos_entregues && " Os produtos são entregues após o 1.º pagamento."}
+          </p>
+        </div>
+      )}
+
+      {venda.estado === "pago" && (
+        <p className="flex items-center gap-2 rounded-md border border-emerald-600/30 bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+          <CheckCircle2 className="h-4 w-4" />
+          Pagamento concluído. Factura {venda.factura.numero ?? "(a emitir)"} concluída.
+        </p>
+      )}
+
+      {pagamentos.length > 0 && (
+        <div>
+          <h4 className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Parcelas</h4>
+          <ul className="divide-y rounded-md border text-sm">
+            {pagamentos.map((p) => (
+              <li key={p.referencia} className="flex items-center justify-between gap-2 px-3 py-2">
+                <span className="tabular-nums">
+                  {p.numero_parcela}.ª · {formatKz(p.valor)}
+                </span>
+                <span className="flex items-center gap-1 text-xs">
+                  {p.estado === "pago" ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : p.estado === "falhado" ? (
+                    <XCircle className="h-3.5 w-3.5 text-destructive" />
+                  ) : (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  {ROTULO_PAGAMENTO[p.estado]}
+                  {p.estado === "falhado" && p.mensagem ? ` — ${p.mensagem}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {venda.factura.erro && (
+        <p className="text-xs text-amber-700 dark:text-amber-300">
+          Documento fiscal pendente: {venda.factura.erro}. Será reenviado automaticamente.
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>
+          Factura: {venda.factura.numero ?? "a emitir"}
+          {venda.produtos_entregues && " · Produtos entregues"}
+        </span>
+        {onCancelar && venda.estado === "pendente" && venda.pago === 0 && !plano.pedido_em_curso && (
+          <Button variant="ghost" size="sm" onClick={onCancelar} disabled={aProcessar}>
+            Cancelar venda
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
+

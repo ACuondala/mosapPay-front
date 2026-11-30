@@ -1,0 +1,325 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 140 14% 96%;
+    --foreground: 152 28% 9%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 152 24% 10%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 152 24% 10%;
+
+    --primary: 143 78% 29%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 48 99% 50%;
+    --secondary-foreground: 152 32% 12%;
+
+    --muted: 142 14% 92%;
+    --muted-foreground: 152 8% 40%;
+
+    --accent: 143 44% 92%;
+    --accent-foreground: 143 78% 22%;
+
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 142 12% 87%;
+    --input: 142 12% 86%;
+    --ring: 48 95% 48%;
+
+    --radius: 0.9rem;
+
+    --sidebar-background: 152 30% 11%;
+    --sidebar-foreground: 140 16% 84%;
+    --sidebar-primary: 48 99% 50%;
+    --sidebar-primary-foreground: 152 32% 12%;
+    --sidebar-accent: 152 24% 17%;
+    --sidebar-accent-foreground: 140 16% 92%;
+    --sidebar-border: 152 18% 19%;
+    --sidebar-ring: 48 99% 50%;
+
+    /* Custom tokens */
+    --success: 145 72% 37%;
+    --success-foreground: 0 0% 100%;
+    --warning: 34 95% 46%;
+    --warning-foreground: 0 0% 100%;
+    --info: 210 82% 50%;
+    --info-foreground: 0 0% 100%;
+
+    --surface: 0 0% 100%;
+    --surface-2: 142 20% 98%;
+    --glass-bg: 0 0% 100% / 0.72;
+    --glass-border: 142 20% 100% / 0.6;
+
+    --gradient-brand: linear-gradient(135deg, hsl(143 78% 29%), hsl(48 99% 50%));
+    --gradient-primary: linear-gradient(135deg, hsl(143 74% 34%), hsl(143 80% 24%));
+    --gradient-gold: linear-gradient(135deg, hsl(48 99% 52%), hsl(34 97% 46%));
+    --gradient-accent: linear-gradient(135deg, hsl(45 98% 52%), hsl(28 92% 48%));
+    --gradient-hero: linear-gradient(140deg, hsl(152 30% 10%) 0%, hsl(150 34% 14%) 45%, hsl(143 42% 17%) 100%);
+    --gradient-mesh:
+      radial-gradient(58rem 40rem at 8% -8%, hsl(143 70% 40% / 0.1), transparent 60%),
+      radial-gradient(46rem 34rem at 108% 0%, hsl(45 95% 55% / 0.1), transparent 55%),
+      radial-gradient(40rem 40rem at 50% 120%, hsl(143 60% 45% / 0.06), transparent 60%);
+
+    --shadow-xs: 0 1px 2px hsl(152 30% 12% / 0.05);
+    --shadow-card: 0 1px 2px hsl(152 30% 12% / 0.04), 0 6px 16px -8px hsl(152 30% 12% / 0.1);
+    --shadow-elevated: 0 2px 6px hsl(152 30% 12% / 0.06), 0 16px 40px -12px hsl(152 30% 14% / 0.18);
+    --shadow-glow: 0 0 0 1px hsl(48 95% 50% / 0.25), 0 12px 32px -10px hsl(45 95% 50% / 0.35);
+    --shadow-glow-green: 0 10px 30px -12px hsl(143 70% 30% / 0.45);
+
+    --font-heading: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-body: 'Inter', system-ui, sans-serif;
+  }
+
+  .dark {
+    --background: 152 28% 5%;
+    --foreground: 140 14% 92%;
+    --card: 152 24% 8%;
+    --card-foreground: 140 14% 92%;
+    --popover: 152 26% 8%;
+    --popover-foreground: 140 14% 92%;
+    --primary: 143 60% 44%;
+    --primary-foreground: 152 40% 6%;
+    --secondary: 48 95% 53%;
+    --secondary-foreground: 152 32% 12%;
+    --muted: 152 16% 14%;
+    --muted-foreground: 140 10% 58%;
+    --accent: 152 22% 15%;
+    --accent-foreground: 143 58% 62%;
+    --destructive: 0 62% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 152 16% 17%;
+    --input: 152 16% 18%;
+    --ring: 48 90% 52%;
+    --sidebar-background: 152 32% 6%;
+    --sidebar-foreground: 140 16% 84%;
+    --sidebar-primary: 48 99% 50%;
+    --sidebar-primary-foreground: 152 32% 10%;
+    --sidebar-accent: 152 22% 13%;
+    --sidebar-accent-foreground: 140 16% 92%;
+    --sidebar-border: 152 18% 14%;
+    --sidebar-ring: 48 99% 50%;
+
+    --surface: 152 24% 9%;
+    --surface-2: 152 22% 11%;
+    --glass-bg: 152 24% 10% / 0.6;
+    --glass-border: 142 30% 60% / 0.12;
+
+    --gradient-hero: linear-gradient(140deg, hsl(152 34% 7%) 0%, hsl(150 32% 10%) 50%, hsl(143 38% 12%) 100%);
+    --gradient-mesh:
+      radial-gradient(58rem 40rem at 6% -10%, hsl(143 70% 40% / 0.12), transparent 60%),
+      radial-gradient(46rem 34rem at 110% 0%, hsl(45 95% 55% / 0.08), transparent 55%),
+      radial-gradient(40rem 40rem at 50% 120%, hsl(143 60% 45% / 0.05), transparent 60%);
+
+    --shadow-xs: 0 1px 2px hsl(0 0% 0% / 0.3);
+    --shadow-card: 0 1px 2px hsl(0 0% 0% / 0.35), 0 8px 20px -10px hsl(0 0% 0% / 0.5);
+    --shadow-elevated: 0 2px 8px hsl(0 0% 0% / 0.4), 0 20px 48px -14px hsl(0 0% 0% / 0.6);
+    --shadow-glow: 0 0 0 1px hsl(48 90% 52% / 0.3), 0 14px 36px -12px hsl(45 90% 50% / 0.4);
+    --shadow-glow-green: 0 12px 34px -12px hsl(143 65% 40% / 0.5);
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    font-family: var(--font-body);
+    background-image: var(--gradient-mesh);
+    background-attachment: fixed;
+    background-repeat: no-repeat;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: "cv02", "cv03", "cv04", "ss01";
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.02em;
+  }
+}
+
+@layer components {
+  .stat-card,
+  .card-surface {
+    @apply relative bg-card rounded-2xl p-4 md:p-6 border border-border;
+    box-shadow: var(--shadow-card);
+    transition: box-shadow 0.25s ease, transform 0.25s ease, border-color 0.25s ease;
+  }
+  .stat-card:hover,
+  .card-surface:hover {
+    box-shadow: var(--shadow-elevated);
+    transform: translateY(-2px);
+  }
+
+  /* Thin brand gradient line on top of cards */
+  .accent-top {
+    position: relative;
+    overflow: hidden;
+  }
+  .accent-top::before {
+    content: "";
+    @apply pointer-events-none absolute inset-x-0 top-0 h-0.5 opacity-70 transition-opacity duration-300;
+    background: linear-gradient(90deg, transparent, hsl(var(--primary) / 0.8), hsl(var(--secondary) / 0.9), transparent);
+  }
+  .accent-top:hover::before,
+  .group:hover .accent-top::before {
+    opacity: 1;
+  }
+
+  .gradient-text {
+    background: var(--gradient-brand);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+  .stat-value {
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    overflow-wrap: anywhere;
+    font-size: clamp(0.9rem, 0.72rem + 0.9vw, 1.2rem);
+  }
+  .stat-value-lg {
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    overflow-wrap: anywhere;
+    font-size: clamp(1rem, 0.78rem + 1.35vw, 1.6rem);
+  }
+
+  .bg-grid {
+    background-image:
+      linear-gradient(hsl(var(--border) / 0.6) 1px, transparent 1px),
+      linear-gradient(90deg, hsl(var(--border) / 0.6) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+
+  .sidebar-link {
+    @apply relative flex items-center gap-3 px-4 py-2.5 rounded-lg text-sm font-medium transition-all duration-200;
+    color: hsl(var(--sidebar-foreground));
+  }
+  .sidebar-link:hover {
+    background: hsl(var(--sidebar-accent));
+    color: hsl(var(--sidebar-accent-foreground));
+  }
+  .sidebar-link.active {
+    background: hsl(var(--sidebar-primary) / 0.16);
+    color: hsl(var(--sidebar-primary));
+  }
+  .sidebar-link.active::before {
+    content: "";
+    @apply absolute left-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-r-full;
+    background: hsl(var(--sidebar-primary));
+  }
+
+  .page-title {
+    @apply text-2xl font-bold tracking-tight;
+    font-family: var(--font-heading);
+  }
+
+  .badge-status {
+    @apply inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ring-1 ring-inset;
+  }
+  .badge-active {
+    @apply badge-status;
+    background: hsl(var(--success) / 0.12);
+    color: hsl(var(--success));
+    --tw-ring-color: hsl(var(--success) / 0.25);
+  }
+  .badge-pending {
+    @apply badge-status;
+    background: hsl(var(--warning) / 0.12);
+    color: hsl(var(--warning));
+    --tw-ring-color: hsl(var(--warning) / 0.25);
+  }
+  .badge-suspended {
+    @apply badge-status;
+    background: hsl(var(--destructive) / 0.12);
+    color: hsl(var(--destructive));
+    --tw-ring-color: hsl(var(--destructive) / 0.25);
+  }
+  .badge-info {
+    @apply badge-status;
+    background: hsl(var(--info) / 0.12);
+    color: hsl(var(--info));
+    --tw-ring-color: hsl(var(--info) / 0.25);
+  }
+
+  /* Hide scrollbar but keep scroll functionality */
+  .scrollbar-hide {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@layer base {
+  /* Subtle custom scrollbar */
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.4);
+    background-clip: padding-box;
+    border: 2px solid transparent;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
+  }
+
+  /* Refined focus rings */
+  :focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px hsl(var(--ring) / 0.4);
+    border-radius: var(--radius);
+  }
+}
+
+@media print {
+  body { background: white !important; background-image: none !important; }
+  .print\:hidden, aside, header, nav { display: none !important; }
+  main { margin: 0 !important; padding: 0 !important; max-width: 100% !important; }
+  #report-print-area { border: none !important; border-radius: 0 !important; box-shadow: none !important; }
+  table { page-break-inside: auto; }
+  tr { page-break-inside: avoid; }
+}
+
+/* Manter Leaflet abaixo de modais (shadcn Dialog usa z-50) */
+.leaflet-pane,
+.leaflet-top,
+.leaflet-bottom,
+.leaflet-control,
+.leaflet-popup-pane,
+.leaflet-tooltip-pane {
+  z-index: 30 !important;
+}
+.leaflet-container { z-index: 0 !important; }
+

@@ -72,6 +72,46 @@ export class ApiError extends Error {
   }
 }
 
+export const NETWORK_ERROR_MESSAGE =
+  "Não foi possível ligar ao servidor. Verifique a ligação à internet e tente novamente.";
+
+/** Mensagem por estado HTTP, quando a API não manda uma legível. */
+const STATUS_MESSAGES: Record<number, string> = {
+  400: "O pedido não é válido. Verifique os dados e tente novamente.",
+  401: "A sua sessão terminou. Inicie sessão novamente.",
+  403: "Não tem permissão para realizar esta ação.",
+  404: "O registo ou a página pedida não existe.",
+  405: "Esta operação não é permitida.",
+  409: "Os dados foram alterados entretanto. Atualize a página e tente novamente.",
+  413: "O ficheiro ou os dados enviados são demasiado grandes.",
+  419: "A sua sessão expirou. Atualize a página e tente novamente.",
+  422: "Os dados enviados não são válidos. Verifique os campos assinalados.",
+  429: "Demasiados pedidos seguidos. Aguarde um momento e tente novamente.",
+  503: "O serviço está temporariamente indisponível. Tente novamente dentro de momentos.",
+};
+
+const SERVER_ERROR_MESSAGE =
+  "Ocorreu um erro no servidor. Tente novamente dentro de momentos; se persistir, contacte o suporte.";
+
+/** Mensagens por omissão do Laravel/Symfony, em inglês: trocadas pela do estado. */
+const TECHNICAL_MESSAGE =
+  /^(unauthenticated|this action is unauthorized|too many attempts|not found|server error|forbidden|method not allowed|the given data was invalid|csrf token mismatch|page expired|service unavailable)\.?$|could not be found|is not supported for route|SQLSTATE|exception/i;
+
+/**
+ * Mensagem para o utilizador final. Os erros 5xx nunca mostram o texto do
+ * servidor (em modo debug traz SQL e nomes de classes).
+ */
+export function readableErrorMessage(status: number, body: unknown): string {
+  if (status >= 500) return STATUS_MESSAGES[status] ?? SERVER_ERROR_MESSAGE;
+
+  const message = (body as { message?: unknown } | undefined)?.message;
+  if (typeof message === "string" && message.trim() && !TECHNICAL_MESSAGE.test(message.trim())) {
+    return message;
+  }
+
+  return STATUS_MESSAGES[status] ?? "Não foi possível concluir a operação. Tente novamente.";
+}
+
 export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
@@ -89,19 +129,21 @@ export async function apiFetch<T>(
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, { ...init, headers });
+  } catch (err) {
+    // Sem resposta: sem rede, servidor desligado ou bloqueado (CORS).
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new ApiError(NETWORK_ERROR_MESSAGE, 0);
+  }
 
   if (res.status === 204) return undefined as T;
 
   const body = await res.json().catch(() => ({}));
 
   if (!res.ok) {
-    const message =
-      typeof body?.message === "string" ? body.message : `HTTP ${res.status}`;
+    const message = readableErrorMessage(res.status, body);
 
     // Só redirecciona quando HAVIA sessão (token expirou/foi revogado) — um
     // 401 de credenciais erradas no próprio formulário de login (sem token
@@ -271,10 +313,11 @@ export function getErrorMessage(err: unknown): string {
     const firstFieldError = body?.errors
       ? Object.values(body.errors)[0]?.[0]
       : undefined;
-    return firstFieldError ?? body?.message ?? err.message;
+    // err.message já é legível (ver readableErrorMessage).
+    return err.status >= 500 ? err.message : firstFieldError ?? err.message;
   }
-  if (err instanceof Error) return err.message;
-  return "Erro desconhecido";
+  if (err instanceof Error && err.message) return err.message;
+  return "Ocorreu um erro inesperado. Tente novamente.";
 }
 
 // Invoice Series API

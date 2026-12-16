@@ -12,11 +12,19 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
+export interface UserMenuProps {
+  /** Página de perfil no menu (no portal do fornecedor, o perfil da empresa). */
+  profilePath?: string;
+  profileLabel?: string;
+  /** Para onde vai depois de terminar a sessão. */
+  logoutRedirect?: string;
+}
+
 /**
  * Utilizador autenticado no header: avatar com iniciais, nome e perfil
  * (o texto esconde-se em ecrãs pequenos) e menu com o email e o logout.
  */
-export default function UserMenu() {
+export default function UserMenu({ profilePath = "/perfil", profileLabel = "O meu perfil", logoutRedirect }: UserMenuProps = {}) {
   const { user, authUser, profile, clearSession } = useAuth();
   const [leaving, setLeaving] = useState(false);
 
@@ -27,7 +35,7 @@ export default function UserMenu() {
 
   const logout = () => {
     setLeaving(true);
-    clearSession();
+    clearSession(logoutRedirect);
   };
 
   return (
@@ -69,7 +77,7 @@ export default function UserMenu() {
         )}
         <DropdownMenuSeparator />
         <DropdownMenuItem asChild className="cursor-pointer">
-          <Link to="/perfil"><UserRound className="mr-2 h-4 w-4" /> O meu perfil</Link>
+          <Link to={profilePath}><UserRound className="mr-2 h-4 w-4" /> {profileLabel}</Link>
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem

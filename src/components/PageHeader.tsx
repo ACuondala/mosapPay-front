@@ -3,7 +3,7 @@ import { motion } from "framer-motion";
 
 interface PageHeaderProps {
   title: string;
-  description?: string;
+  description?: ReactNode;
   icon?: React.ComponentType<{ className?: string }>;
   actions?: ReactNode;
   children?: ReactNode;
@@ -28,7 +28,7 @@ const PageHeader = ({ title, description, icon: Icon, actions, children }: PageH
             {title}
           </h1>
           {description && (
-            <p className="text-sm text-muted-foreground mt-1 line-clamp-2">{description}</p>
+            <div className="text-sm text-muted-foreground mt-1 line-clamp-2">{description}</div>
           )}
           {children}
         </div>

@@ -1,16 +1,17 @@
 import { useState, useMemo, useRef, useEffect } from "react";
 import { motion } from "framer-motion";
-import { MapPin, School, Users, Loader2, Search, Filter, CheckCircle, XCircle, TrendingUp, Globe } from "lucide-react";
-import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { MapPin, School, Users, Search, Filter, CheckCircle, XCircle, Globe, ShieldCheck } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useProvincesData } from "@/hooks/useProvincesData";
-import { ValidateSchoolCountsButton } from "@/components/escolas/ValidateSchoolCountsButton";
 import { Button } from "@/components/ui/button";
-import { ShieldCheck } from "lucide-react";
+import { ErrorState } from "@/components/ui/error-state";
+import { ApiError, getErrorMessage } from "@/integrations/api/client";
+import { ECAS_KEY, ecasApi } from "@/integrations/api/ecas";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 
@@ -37,8 +38,19 @@ const PROVINCE_COORDS: Record<string, [number, number]> = {
   zaire: [-6.3, 13.4],
 };
 
+/** Slug da província (a API já o manda; este é o recurso para dados antigos). */
+const slugOf = (p: { slug: string | null; name: string }) =>
+  p.slug || p.name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+
 const EscolasCampo = () => {
-  const { provinces, schools, loading } = useProvincesData();
+  const navigate = useNavigate();
+  // Totais calculados na API, só com as ECAs que o utilizador pode ver.
+  const { data: summary, isLoading: loading, error, refetch, isFetching } = useQuery({
+    queryKey: [...ECAS_KEY, "summary"],
+    queryFn: ecasApi.summary,
+    // Sem permissão ou sessão: repetir não muda a resposta.
+    retry: (count, err) => !(err instanceof ApiError && [401, 403].includes(err.status)) && count < 2,
+  });
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [hoveredProvince, setHoveredProvince] = useState<string | null>(null);
@@ -46,33 +58,34 @@ const EscolasCampo = () => {
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markersRef = useRef<L.Marker[]>([]);
 
-  const provincesWithStats = useMemo(() => {
-    return provinces.map((p) => {
-      const provSchools = schools.filter((s) => s.province_id === p.id);
-      const activeSchools = provSchools.filter((s) => s.status === "Ativa").length;
-      return {
-        ...p,
-        schoolCount: provSchools.length,
-        activeSchoolCount: activeSchools,
-        inactiveSchoolCount: provSchools.length - activeSchools,
-        farmerCount: provSchools.reduce((sum, s) => sum + Number(s.total_farmers), 0),
-      };
-    });
-  }, [provinces, schools]);
+  const provincesWithStats = useMemo(
+    () =>
+      (summary?.provinces ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        slug: slugOf(p),
+        capital: p.capital,
+        schoolCount: p.ecas,
+        activeSchoolCount: p.active,
+        inactiveSchoolCount: p.inactive,
+        farmerCount: p.farmers,
+      })),
+    [summary],
+  );
 
-  const totals = useMemo(() => {
-    const totalSchools = schools.length;
-    const activeSchools = schools.filter((s) => s.status === "Ativa").length;
-    const totalFarmers = schools.reduce((sum, s) => sum + Number(s.total_farmers), 0);
-    const activeProvinces = provincesWithStats.filter((p) => p.schoolCount > 0).length;
-    return { totalSchools, activeSchools, inactiveSchools: totalSchools - activeSchools, totalFarmers, activeProvinces };
-  }, [schools, provincesWithStats]);
+  const totals = {
+    totalSchools: summary?.total ?? 0,
+    activeSchools: summary?.active ?? 0,
+    inactiveSchools: summary?.inactive ?? 0,
+    totalFarmers: summary?.farmers ?? 0,
+    activeProvinces: summary?.provinces_with_ecas ?? 0,
+  };
 
   const filtered = useMemo(() => {
     let result = provincesWithStats;
     if (search.trim()) {
       const q = search.toLowerCase();
-      result = result.filter((p) => p.name.toLowerCase().includes(q) || p.capital.toLowerCase().includes(q));
+      result = result.filter((p) => p.name.toLowerCase().includes(q) || (p.capital ?? "").toLowerCase().includes(q));
     }
     if (statusFilter === "com_escolas") result = result.filter((p) => p.schoolCount > 0);
     if (statusFilter === "sem_escolas") result = result.filter((p) => p.schoolCount === 0);
@@ -81,7 +94,7 @@ const EscolasCampo = () => {
 
   /* ─── Leaflet map ─── */
   useEffect(() => {
-    if (loading || !mapRef.current || mapInstanceRef.current) return;
+    if (loading || !summary || !mapRef.current || mapInstanceRef.current) return;
     // Mesmo mapa das Parcelas: satélite Esri com a camada de nomes por cima,
     // centrado em Angola.
     const map = L.map(mapRef.current, { center: [-12.0, 17.0], zoom: 5, scrollWheelZoom: true });
@@ -98,7 +111,7 @@ const EscolasCampo = () => {
       map.remove();
       mapInstanceRef.current = null;
     };
-  }, [loading]);
+  }, [loading, summary]);
 
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -129,16 +142,19 @@ const EscolasCampo = () => {
       });
 
       const marker = L.marker(coords, { icon })
-        .bindTooltip(`<strong>${p.name}</strong><br/>${p.schoolCount} escolas · ${p.farmerCount} produtores`, { direction: "top", offset: [0, -size / 2] })
+        .bindTooltip(
+          `<strong>${p.name}</strong><br/>${p.schoolCount.toLocaleString("pt-AO")} escolas · ${p.farmerCount.toLocaleString("pt-AO")} produtores`,
+          { direction: "top", offset: [0, -size / 2] },
+        )
         .addTo(map);
 
       marker.on("click", () => {
-        window.location.href = `/escolas/provincia/${p.slug}`;
+        navigate(`/escolas/provincia/${p.slug}`);
       });
 
       markersRef.current.push(marker);
     });
-  }, [provincesWithStats, hoveredProvince]);
+  }, [provincesWithStats, hoveredProvince, navigate]);
 
   if (loading) {
     return (
@@ -190,6 +206,27 @@ const EscolasCampo = () => {
     );
   }
 
+  if (error || !summary) {
+    const denied = error instanceof ApiError && error.status === 403;
+    return (
+      <div className="space-y-5 md:space-y-6">
+        <h1 className="page-title text-xl md:text-2xl flex items-center gap-2">
+          <School className="h-6 w-6 text-primary" />
+          Escolas de Campo
+        </h1>
+        <Card>
+          <ErrorState
+            title={denied ? "Sem acesso às escolas de campo" : "Não foi possível carregar as escolas de campo"}
+            description={getErrorMessage(error)}
+            error={error instanceof Error ? error : null}
+            onRetry={denied ? undefined : () => refetch()}
+          />
+          {isFetching && <p className="pb-6 text-center text-xs text-muted-foreground">A tentar novamente…</p>}
+        </Card>
+      </div>
+    );
+  }
+
   const statCards = [
     { label: "Total Escolas", value: totals.totalSchools, icon: School, color: "text-primary", bg: "bg-primary/10" },
     { label: "Escolas Ativas", value: totals.activeSchools, icon: CheckCircle, color: "text-success", bg: "bg-success/10" },
@@ -212,7 +249,6 @@ const EscolasCampo = () => {
           </p>
         </div>
         <div className="flex gap-2">
-          <ValidateSchoolCountsButton />
           <Button asChild variant="outline" size="sm" className="gap-2">
             <Link to="/escolas/auditoria">
               <ShieldCheck className="h-4 w-4" />
@@ -297,7 +333,7 @@ const EscolasCampo = () => {
                     <h3 className="font-heading font-bold text-sm md:text-base leading-tight break-words">{province.name}</h3>
                     <p className="text-[10px] md:text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
                       <MapPin className="h-3 w-3 shrink-0" />
-                      <span className="truncate">{province.capital}</span>
+                      <span className="truncate">{province.capital ?? "Capital não registada"}</span>
                     </p>
                   </div>
                   {province.schoolCount > 0 ? (
@@ -334,12 +370,12 @@ const EscolasCampo = () => {
                 <div className="flex items-center gap-x-4 gap-y-1 flex-wrap pt-3 border-t border-border mt-auto">
                   <div className="flex items-center gap-1.5 text-xs md:text-sm">
                     <School className="h-4 w-4 text-primary shrink-0" />
-                    <span className="font-bold">{province.schoolCount}</span>
+                    <span className="font-bold">{province.schoolCount.toLocaleString("pt-AO")}</span>
                     <span className="text-muted-foreground text-[10px] md:text-xs">escolas</span>
                   </div>
                   <div className="flex items-center gap-1.5 text-xs md:text-sm">
                     <Users className="h-4 w-4 text-muted-foreground shrink-0" />
-                    <span className="font-bold">{province.farmerCount}</span>
+                    <span className="font-bold">{province.farmerCount.toLocaleString("pt-AO")}</span>
                     <span className="text-muted-foreground text-[10px] md:text-xs">produtores</span>
                   </div>
                 </div>
@@ -352,7 +388,7 @@ const EscolasCampo = () => {
       {filtered.length === 0 && (
         <div className="text-center py-12 text-muted-foreground">
           <Search className="h-8 w-8 mx-auto mb-2 opacity-40" />
-          <p className="text-sm">Nenhuma província encontrada</p>
+          <p className="text-sm">Nenhuma província corresponde à pesquisa ou ao filtro.</p>
         </div>
       )}
     </div>

@@ -20,7 +20,7 @@ function venda(parcial: Partial<VendaDto> = {}): VendaDto {
     prazo: new Date(Date.now() + 5 * 86_400_000).toISOString(),
     produtos_entregues: true,
     concluida_em: null,
-    factura: { id: "ft1", numero: "FT LOJA-A26/12", erro: null },
+    factura: { id: "fr1", numero: "FR FR6126S1N/12", erro: null },
     plano: {
       aceita_pagamentos: true,
       proxima_parcela: 50000,
@@ -47,16 +47,30 @@ describe("PlanoPagamento", () => {
   it("sem transacções restantes hoje, não deixa pedir PIN e diz quando continuar", () => {
     const v = venda();
     v.plano.limites_hoje = { ...v.plano.limites_hoje, usadas_hoje: 3, restantes_hoje: 0 };
+    v.plano.aceita_pagamentos = false;
     render(<PlanoPagamento venda={v} onPagar={vi.fn()} />);
 
     expect(screen.queryByRole("button", { name: /Pedir PIN/ })).not.toBeInTheDocument();
     expect(screen.getByText(/Pode continuar a pagar amanhã/)).toBeInTheDocument();
   });
 
-  it("venda em atraso avisa que o produtor não pode comprar mais", () => {
-    render(<PlanoPagamento venda={venda({ estado: "em_atraso", estado_rotulo: "Em atraso" })} onPagar={vi.fn()} />);
+  it("com o valor diário esgotado, explica que continua amanhã", () => {
+    const v = venda();
+    v.plano.limites_hoje = { ...v.plano.limites_hoje, valor_maximo_dia: 150000, valor_usado_hoje: 150000, valor_restante_hoje: 0 };
+    v.plano.aceita_pagamentos = false;
+    render(<PlanoPagamento venda={v} onPagar={vi.fn()} />);
 
-    expect(screen.getByText(/não pode fazer novas compras/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Pedir PIN/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/valor máximo de pagamentos de hoje/)).toBeInTheDocument();
+  });
+
+  it("venda expirada avisa que o stock voltou e as parcelas são devolvidas", () => {
+    const v = venda({ estado: "expirada", estado_rotulo: "Expirada" });
+    v.plano.aceita_pagamentos = false;
+    render(<PlanoPagamento venda={v} onPagar={vi.fn()} />);
+
+    expect(screen.getByText(/Venda expirada/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Pedir PIN/ })).not.toBeInTheDocument();
   });
 
   it("venda concluída mostra a factura concluída e não pede mais pagamentos", () => {
@@ -64,23 +78,26 @@ describe("PlanoPagamento", () => {
     v.plano.aceita_pagamentos = false;
     render(<PlanoPagamento venda={v} onPagar={vi.fn()} />);
 
-    expect(screen.getByText(/Factura FT LOJA-A26\/12 concluída/)).toBeInTheDocument();
+    expect(screen.getByText(/Produtos entregues\. Factura FR FR6126S1N\/12/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Pedir PIN/ })).not.toBeInTheDocument();
   });
 
-  it("só oferece cancelar antes do primeiro pagamento", () => {
+  it("oferece cancelar enquanto a venda está em aberto e sem PIN em curso", () => {
     const onCancelar = vi.fn();
-    const { rerender } = render(<PlanoPagamento venda={venda()} onPagar={vi.fn()} onCancelar={onCancelar} />);
-    expect(screen.queryByRole("button", { name: "Cancelar venda" })).not.toBeInTheDocument();
-
-    rerender(
-      <PlanoPagamento
-        venda={venda({ estado: "pendente", pago: 0, em_divida: 180000, parcelas_pagas: 0, produtos_entregues: false })}
-        onPagar={vi.fn()}
-        onCancelar={onCancelar}
-      />,
-    );
+    const v = venda();
+    const { rerender } = render(<PlanoPagamento venda={v} onPagar={vi.fn()} onCancelar={onCancelar} />);
     fireEvent.click(screen.getByRole("button", { name: "Cancelar venda" }));
     expect(onCancelar).toHaveBeenCalledOnce();
+
+    const emCurso = venda();
+    emCurso.plano.pedido_em_curso = {
+      referencia: "MOSAP3X", venda_id: "v1", estado: "em_curso", valor: 50000, numero_parcela: 3,
+      mensagem: null, transaccao_unitel: null, criado_em: null, concluido_em: null,
+    };
+    rerender(<PlanoPagamento venda={emCurso} onPagar={vi.fn()} onCancelar={onCancelar} />);
+    expect(screen.queryByRole("button", { name: "Cancelar venda" })).not.toBeInTheDocument();
+
+    rerender(<PlanoPagamento venda={venda({ estado: "pago", pago: 180000, em_divida: 0 })} onPagar={vi.fn()} onCancelar={onCancelar} />);
+    expect(screen.queryByRole("button", { name: "Cancelar venda" })).not.toBeInTheDocument();
   });
 });

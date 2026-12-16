@@ -1,107 +1,66 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { useOutletContext, useSearchParams, Navigate } from "react-router-dom";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { Package, Warehouse } from "lucide-react";
-import FornecedorProdutos from "./FornecedorProdutos";
-import FornecedorStock from "./FornecedorStock";
+import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import { AlertTriangle, Package } from "lucide-react";
+import PageHeader from "@/components/PageHeader";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePortal } from "@/components/fornecedor/portalContext";
+import { portalSource } from "@/components/fornecedores/catalogSource";
+import SupplierProductsTab, { type ProductsView } from "@/components/fornecedores/SupplierProductsTab";
 
-type Ctx = { supplier: { id: string; name: string; status: string; user_id: string } };
+const TABS: ProductsView[] = ["catalog", "stock"];
 
-const VALID_TABS = ["produtos", "stock"] as const;
-type TabKey = (typeof VALID_TABS)[number];
-
-const SCROLL_KEY = "fornecedor-catalogo:scroll";
-
-const readScroll = (): Record<TabKey, number> => {
-  try {
-    const raw = sessionStorage.getItem(SCROLL_KEY);
-    if (raw) return { produtos: 0, stock: 0, ...JSON.parse(raw) };
-  } catch {}
-  return { produtos: 0, stock: 0 };
-};
-
-const FornecedorCatalogo = () => {
-  const ctx = useOutletContext<Ctx>();
+/**
+ * Catálogo e stock da empresa, em dois separadores:
+ * - Catálogo: o que cada produto é (nome, categoria, PATEC, unidade e
+ *   limite por época), com editar e eliminar;
+ * - Stock & Preço: quantidade, mínimo, preço e estado, com entradas,
+ *   saídas e mudança de preço.
+ * O separador fica no URL (?tab=stock), para o alerta de stock abrir direto.
+ * Um vendedor só consulta. Tudo pela API do portal.
+ */
+export default function FornecedorCatalogo() {
+  const { portal } = usePortal();
+  const source = useMemo(
+    () => portalSource(!!portal?.canManage, portal?.manageMessage),
+    [portal?.canManage, portal?.manageMessage],
+  );
   const [params, setParams] = useSearchParams();
-  const raw = params.get("tab");
-  const tab: TabKey = (VALID_TABS as readonly string[]).includes(raw || "") ? (raw as TabKey) : "produtos";
+  const tab: ProductsView = TABS.includes(params.get("tab") as ProductsView) ? (params.get("tab") as ProductsView) : "catalog";
 
-  const scrollRef = useRef<Record<TabKey, number>>(readScroll());
-  const prevTabRef = useRef<TabKey>(tab);
-  const pendingRestoreRef = useRef<number | null>(null);
+  // Só o resumo (1 produto por página): o nº no mínimo vem da API.
+  const { data: summary } = useQuery({
+    queryKey: [...source.key, "products", "summary"],
+    queryFn: async () => (await source.productsPage({ page: 1, per_page: 1 })).summary,
+  });
+  const low = summary?.low_stock ?? 0;
 
-  // Track scroll position per tab.
-  useEffect(() => {
-    const onScroll = () => {
-      scrollRef.current[prevTabRef.current] = window.scrollY;
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      window.removeEventListener("scroll", onScroll);
-      try { sessionStorage.setItem(SCROLL_KEY, JSON.stringify(scrollRef.current)); } catch {}
-    };
-  }, []);
-
-  const setTab = (next: string) => {
-    // Save current tab scroll, then schedule restore for the new tab.
-    scrollRef.current[prevTabRef.current] = window.scrollY;
-    try { sessionStorage.setItem(SCROLL_KEY, JSON.stringify(scrollRef.current)); } catch {}
-    pendingRestoreRef.current = scrollRef.current[next as TabKey] ?? 0;
-    prevTabRef.current = next as TabKey;
-    const p = new URLSearchParams(params);
-    p.set("tab", next);
-    setParams(p, { replace: true });
-  };
-
-  // Restore scroll after tab content paints. Retry a couple of frames for async-loaded content.
-  useLayoutEffect(() => {
-    if (pendingRestoreRef.current == null) return;
-    const target = pendingRestoreRef.current;
-    pendingRestoreRef.current = null;
-    let tries = 0;
-    const restore = () => {
-      window.scrollTo({ top: target, behavior: "auto" });
-      if (++tries < 6 && Math.abs(window.scrollY - target) > 4) requestAnimationFrame(restore);
-    };
-    requestAnimationFrame(restore);
-  }, [tab]);
-
-  // Re-expose the outlet context to the embedded pages.
-  // Both inner pages read via useOutletContext, which already has `supplier`.
   return (
-    <div className="space-y-4">
-      <div>
-        <h1 className="text-xl font-heading font-bold flex items-center gap-2">
-          <Package className="h-5 w-5 text-primary" /> Catálogo &amp; Stock
-        </h1>
-        <p className="text-muted-foreground text-sm">
-          Gestão de produtos, importação a partir de PATEC, stock, preços e histórico de movimentos da loja {ctx.supplier.name}.
-        </p>
-      </div>
-
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="grid w-full max-w-md grid-cols-2">
-          <TabsTrigger value="produtos" className="gap-2">
-            <Package className="h-4 w-4" /> Catálogo
-          </TabsTrigger>
-          <TabsTrigger value="stock" className="gap-2">
-            <Warehouse className="h-4 w-4" /> Stock &amp; Preços
+    <div className="space-y-5">
+      <PageHeader
+        title="Catálogo & Stock"
+        description="Produtos da empresa, o stock e os preços. O stock altera-se com entradas, saídas e acertos, e fica tudo no histórico."
+        icon={Package}
+      />
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setParams((p) => { const next = new URLSearchParams(p); next.set("tab", v); return next; }, { replace: true })}
+        className="space-y-4"
+      >
+        <TabsList>
+          <TabsTrigger value="catalog">Catálogo</TabsTrigger>
+          <TabsTrigger value="stock" className="gap-1.5">
+            Stock & Preço
+            {low > 0 && (
+              <span className="inline-flex items-center gap-0.5 rounded-full bg-destructive px-1.5 text-[10px] font-semibold text-destructive-foreground" title={`${low} no stock mínimo`}>
+                <AlertTriangle className="h-3 w-3" aria-hidden />{low}
+              </span>
+            )}
           </TabsTrigger>
         </TabsList>
-
-        <TabsContent value="produtos" forceMount className="mt-4 data-[state=inactive]:hidden">
-          <FornecedorProdutos />
-        </TabsContent>
-        <TabsContent value="stock" forceMount className="mt-4 data-[state=inactive]:hidden">
-          <FornecedorStock />
-        </TabsContent>
+        <TabsContent value="catalog" className="mt-0"><SupplierProductsTab source={source} view="catalog" /></TabsContent>
+        <TabsContent value="stock" className="mt-0"><SupplierProductsTab source={source} view="stock" /></TabsContent>
       </Tabs>
     </div>
   );
-};
-
-export const RedirectToCatalogo = ({ tab }: { tab: TabKey }) => (
-  <Navigate to={`/fornecedor/catalogo?tab=${tab}`} replace />
-);
-
-export default FornecedorCatalogo;
+}

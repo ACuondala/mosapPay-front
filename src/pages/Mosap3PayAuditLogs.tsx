@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   Shield,
   Search,
@@ -35,22 +36,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { getErrorMessage } from "@/integrations/api/client";
+import { auditApi, fetchAllAuditPages, type ApiAuditLog } from "@/integrations/api/audit";
+import { useDebouncedValue } from "@/hooks/useServerTable";
 import { toast } from "sonner";
 import { ErrorState } from "@/components/ui/error-state";
 
 const PAGE_SIZE = 15;
 
-interface AuditLog {
-  id: string;
-  user_id: string | null;
-  user_name: string | null;
-  action: string;
-  entity_type: string;
-  entity_id: string | null;
-  details: any;
-  created_at: string;
-}
+type AuditLog = ApiAuditLog;
 
 const ACTION_COLORS: Record<string, string> = {
   create: "bg-primary/10 text-primary border-primary/20",
@@ -66,6 +60,15 @@ const ACTION_LABELS: Record<string, string> = {
   delete: "Eliminação",
   stock_movement: "Mov. Stock",
   login: "Login",
+  sim_status_update: "Estado do SIM",
+  pos_contact_manager_sim_blocked: "SIM bloqueado (POS)",
+  orphan_phone_link: "Associar órfão",
+  orphan_phone_unlink: "Desassociar órfão",
+  orphan_phone_reconcile: "Reconciliar órfãos",
+  province_review_generate: "Gerar revisão",
+  province_review_apply: "Aplicar revisão",
+  province_review_delete: "Eliminar revisão",
+  anomalia_falso_positivo: "Anomalia: falso positivo",
 };
 
 const ENTITY_LABELS: Record<string, string> = {
@@ -74,108 +77,88 @@ const ENTITY_LABELS: Record<string, string> = {
   supplier_product: "Produto",
   supplier: "Fornecedor",
   farmer: "Produtor",
+  orphan_phone: "Telefone órfão",
+  province_review: "Revisão por província",
+  anomalia: "Anomalia",
 };
 
 const Mosap3PayAuditLogs = () => {
-  const [logs, setLogs] = useState<AuditLog[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filterAction, setFilterAction] = useState("all");
   const [filterEntity, setFilterEntity] = useState("all");
   const [detailLog, setDetailLog] = useState<AuditLog | null>(null);
   const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState(false);
+  const debSearch = useDebouncedValue(search.trim(), 350);
 
-  useEffect(() => {
-    fetchLogs();
-  }, []);
-
-  // Um único pedido com per_page:500 era o tecto real — nem sequer tentava
-  // ir além disso. Com muitos registos (é o caso de auditoria, que cresce a
-  // cada acção do sistema), listagem e exportação CSV ficavam sempre
-  // incompletas, sem qualquer aviso. fetchAllApiPages pagina de facto até
-  // ao fim (até 500 mil registos por defeito).
-  const fetchLogs = async () => {
-    setLoading(true);
-    setLoadError(null);
-    const rows = await fetchAllApiPages<AuditLog>("/audit-log", {
-      order_by: "created_at",
-      order_dir: "desc",
-    }).catch((e) => {
-      setLoadError(e.message);
-      toast.error("Erro ao carregar logs");
-      return null;
-    });
-    if (rows) {
-      setLogs(rows);
-    }
-    setLoading(false);
+  // Filtros, pesquisa e paginação na API (a auditoria cresce a cada acção).
+  const params = {
+    search: debSearch || undefined,
+    action: filterAction === "all" ? undefined : filterAction,
+    entity_type: filterEntity === "all" ? undefined : filterEntity,
   };
 
-  const filtered = logs.filter((log) => {
-    if (filterAction !== "all" && log.action !== filterAction) return false;
-    if (filterEntity !== "all" && log.entity_type !== filterEntity)
-      return false;
-    if (search) {
-      const s = search.toLowerCase();
-      return (
-        (log.user_name || "").toLowerCase().includes(s) ||
-        (log.entity_id || "").toLowerCase().includes(s) ||
-        log.action.toLowerCase().includes(s) ||
-        log.entity_type.toLowerCase().includes(s)
-      );
-    }
-    return true;
-  });
-
-  const totalPages = Math.ceil(filtered.length / PAGE_SIZE);
-  const paginated = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-
-  // Reset page on filter change
   useEffect(() => {
     setPage(1);
-  }, [search, filterAction, filterEntity]);
+  }, [debSearch, filterAction, filterEntity]);
 
-  const exportCSV = () => {
-    const headers = [
-      "Data",
-      "Utilizador",
-      "Acção",
-      "Entidade",
-      "ID",
-      "Detalhes",
-    ];
-    const rows = filtered.map((l) => [
-      new Date(l.created_at).toLocaleString("pt-AO"),
-      l.user_name || "—",
-      l.action,
-      l.entity_type,
-      l.entity_id || "—",
-      JSON.stringify(l.details || {}),
-    ]);
-    const csv = [headers, ...rows]
-      .map((r) => r.map((c) => `"${c}"`).join(","))
-      .join("\n");
-    const blob = new Blob(["\uFEFF" + csv], {
-      type: "text/csv;charset=utf-8;",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `audit_logs_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.success("Logs exportados para CSV");
+  const logsQuery = useQuery({
+    queryKey: ["audit-logs", params, page],
+    queryFn: () => auditApi.logs({ ...params, page, per_page: PAGE_SIZE }),
+    placeholderData: keepPreviousData,
+  });
+  const today = new Date().toISOString().slice(0, 10);
+  const todayQuery = useQuery({
+    queryKey: ["audit-logs-today", today],
+    queryFn: () => auditApi.logs({ from: today, to: today, per_page: 1 }),
+    staleTime: 60_000,
+  });
+
+  const logs = logsQuery.data?.data ?? [];
+  const total = logsQuery.data?.meta.total ?? 0;
+  const totalPages = logsQuery.data?.meta.last_page ?? 1;
+  const loading = logsQuery.isLoading;
+  const loadError = logsQuery.error ? getErrorMessage(logsQuery.error) : null;
+  const uniqueActions = logsQuery.data?.meta.facets?.actions ?? [];
+  const uniqueEntities = logsQuery.data?.meta.facets?.entity_types ?? [];
+  const paginated = logs;
+
+  const exportCSV = async () => {
+    setExporting(true);
+    try {
+      const all = await fetchAllAuditPages(auditApi.logs, params);
+      const headers = ["Data", "Utilizador", "Acção", "Entidade", "ID", "Detalhes"];
+      const rows = all.map((l) => [
+        new Date(l.created_at).toLocaleString("pt-AO"),
+        l.user_name || "—",
+        l.action,
+        l.entity_type,
+        l.entity_id || "—",
+        JSON.stringify(l.details || {}),
+      ]);
+      const csv = [headers, ...rows]
+        .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","))
+        .join("\n");
+      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `audit_logs_${today}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(`${all.length} registos exportados para CSV`);
+    } catch (e) {
+      toast.error(getErrorMessage(e));
+    } finally {
+      setExporting(false);
+    }
   };
-
-  const uniqueActions = [...new Set(logs.map((l) => l.action))];
-  const uniqueEntities = [...new Set(logs.map((l) => l.entity_type))];
 
   const PaginationControls = () =>
     totalPages > 1 ? (
       <div className="flex items-center justify-between px-4 py-3 border-t">
         <p className="text-xs text-muted-foreground">
-          {filtered.length} registos • Página {page}/{totalPages}
+          {total.toLocaleString("pt-AO")} registos • Página {page}/{totalPages}
         </p>
         <div className="flex gap-1">
           <Button
@@ -209,7 +192,7 @@ const Mosap3PayAuditLogs = () => {
             Rastreabilidade completa de acções no sistema
           </p>
         </div>
-        <Button variant="outline" className="gap-2" onClick={exportCSV}>
+        <Button variant="outline" className="gap-2" onClick={exportCSV} disabled={exporting || total === 0}>
           <Download className="h-4 w-4" /> Exportar CSV
         </Button>
       </div>
@@ -217,19 +200,16 @@ const Mosap3PayAuditLogs = () => {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Card>
           <CardContent className="p-4 text-center">
-            <p className="text-2xl font-bold">{logs.length}</p>
-            <p className="text-xs text-muted-foreground">Total Registos</p>
+            <p className="text-2xl font-bold">{total.toLocaleString("pt-AO")}</p>
+            <p className="text-xs text-muted-foreground">
+              {params.search || params.action || params.entity_type ? "Registos (filtro)" : "Total Registos"}
+            </p>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4 text-center">
             <p className="text-2xl font-bold">
-              {
-                logs.filter((l) => {
-                  const today = new Date().toDateString();
-                  return new Date(l.created_at).toDateString() === today;
-                }).length
-              }
+              {(todayQuery.data?.meta.total ?? 0).toLocaleString("pt-AO")}
             </p>
             <p className="text-xs text-muted-foreground">Hoje</p>
           </CardContent>
@@ -237,9 +217,9 @@ const Mosap3PayAuditLogs = () => {
         <Card>
           <CardContent className="p-4 text-center">
             <p className="text-2xl font-bold">
-              {new Set(logs.map((l) => l.user_name)).size}
+              {uniqueActions.length}
             </p>
-            <p className="text-xs text-muted-foreground">Utilizadores</p>
+            <p className="text-xs text-muted-foreground">Tipos de Acção</p>
           </CardContent>
         </Card>
         <Card>
@@ -295,7 +275,7 @@ const Mosap3PayAuditLogs = () => {
       {loadError ? (
         <Card>
           <CardContent className="p-6">
-            <ErrorState description={loadError} onRetry={fetchLogs} />
+            <ErrorState description={loadError} onRetry={() => logsQuery.refetch()} />
           </CardContent>
         </Card>
       ) : (

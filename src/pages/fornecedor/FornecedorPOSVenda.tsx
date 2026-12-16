@@ -4,6 +4,10 @@ import Mosap3PayPOS from "@/pages/Mosap3PayPOS";
 import ShiftGate from "@/components/fornecedor/ShiftGate";
 import type { PosShiftSession } from "@/hooks/usePosShift";
 
+/**
+ * POS do portal (ecrã e kiosk originais). Tudo o que é dado e regra vem da
+ * API: produtores, PATEC, carrinho, código SMS, venda, parcelas e factura.
+ */
 const FornecedorPOSVenda = () => {
   const { supplier, isSeller } = useOutletContext<{
     supplier: { id: string; name?: string };
@@ -26,8 +30,6 @@ const FornecedorPOSVenda = () => {
 
   return (
     <ShiftGate
-      supplierId={supplier.id}
-      supplierName={supplier.name}
       onShiftReady={onShiftReady}
       saleInProgress={saleInProgress}
     >

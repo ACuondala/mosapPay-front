@@ -10,6 +10,7 @@ import { BarChart3, Download, Users, ShoppingCart, Coins, ChevronLeft, ChevronRi
 import { LoadingState } from "@/components/ui/loading-state";
 import { ErrorState } from "@/components/ui/error-state";
 import { EmptyState } from "@/components/ui/empty-state";
+import PageHeader from "@/components/PageHeader";
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const daysAgoISO = (n: number) => {
@@ -108,14 +109,16 @@ const FornecedorRelatorioVendedores = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <h1 className="text-xl font-heading font-bold flex items-center gap-2">
-          <BarChart3 className="h-5 w-5 text-primary" /> Relatório de Vendas por Vendedor
-        </h1>
-        <Button variant="outline" size="sm" onClick={exportCSV} disabled={rows.length === 0}>
-          <Download className="h-4 w-4 mr-2" /> Exportar CSV
-        </Button>
-      </div>
+      <PageHeader
+        title="Relatório de Vendas por Vendedor"
+        description="Vendas, faturação e turnos de cada vendedor no período escolhido."
+        icon={BarChart3}
+        actions={
+          <Button variant="outline" size="sm" onClick={exportCSV} disabled={rows.length === 0}>
+            <Download className="h-4 w-4 mr-2" /> Exportar CSV
+          </Button>
+        }
+      />
 
       <Card>
         <CardContent className="pt-4 flex flex-wrap gap-3 items-end">

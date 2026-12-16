@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/integrations/api/client";
-import { useAuth } from "@/hooks/useAuth";
 
 export interface PriceAlertReview {
   id: string;
@@ -17,7 +16,7 @@ export function usePriceAlertReviews() {
   return useQuery({
     queryKey: ["price-alert-reviews"],
     queryFn: async () => {
-      const res = await api.get<{ data: PriceAlertReview[] }>("/price-alert-review");
+      const res = await api.get<{ data: PriceAlertReview[] }>("/price-reviews");
       return res.data ?? [];
     },
     staleTime: 30_000,
@@ -26,22 +25,15 @@ export function usePriceAlertReviews() {
 
 export function useUpsertPriceAlertReview() {
   const qc = useQueryClient();
-  const { user } = useAuth();
 
   return useMutation({
-    mutationFn: async (payload: {
-      product_id: string;
-      supplier_id: string;
-      reviewed_price: number;
-      notes?: string | null;
-    }) => {
-      const res = await api.post<{ data: PriceAlertReview }>("/price-alert-review", {
-        product_id: payload.product_id,
-        supplier_id: payload.supplier_id,
-        reviewed_price: payload.reviewed_price,
+    // O preço revisto é o preço actual do produto, lido pela API.
+    mutationFn: async (payload: { product_id: string; notes?: string | null }) => {
+      const res = await api.put<{ data: PriceAlertReview[] }>("/price-reviews", {
+        product_ids: [payload.product_id],
         notes: payload.notes ?? null,
       });
-      return res.data;
+      return res.data ?? [];
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["price-alert-reviews"] }),
   });
@@ -51,7 +43,7 @@ export function useDeletePriceAlertReview() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (id: string) => {
-      await api.delete(`/price-alert-review/${id}`);
+      await api.delete(`/price-reviews/${id}`);
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["price-alert-reviews"] }),
   });
@@ -81,12 +73,14 @@ export interface AbruptChangeRow {
   id: string;
   product_id: string;
   product_name: string;
-  supplier_id: string;
+  unit: string | null;
+  supplier_id: string | null;
   supplier_name: string;
   previous_price: number;
   new_price: number;
   delta: number;
-  change_pct: number;
+  /** null quando o preço anterior era 0 (primeiro preço). */
+  change_pct: number | null;
   reason: string | null;
   created_by: string | null;
   created_at: string;
@@ -104,7 +98,7 @@ export function usePriceAnalysis(params?: {
   return useQuery({
     queryKey: ["price-analysis", minSuppliers, highPct, mediumPct],
     queryFn: async () => {
-      const res = await api.get<{ data: PriceAlertRow[] }>("/price-alerts/analyze", {
+      const res = await api.get<{ data: PriceAlertRow[] }>("/price-analysis", {
         min_suppliers: minSuppliers,
         high_pct: highPct,
         medium_pct: mediumPct,
@@ -118,16 +112,10 @@ export function usePriceAnalysis(params?: {
 export function useBatchUpsertPriceAlertReview() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (
-      items: { product_id: string; supplier_id: string; reviewed_price: number; notes?: string | null }[],
-    ) => {
-      const res = await api.post<{ data: PriceAlertReview[] }>("/price-alert-reviews/batch", {
-        items: items.map((i) => ({
-          product_id: i.product_id,
-          supplier_id: i.supplier_id,
-          reviewed_price: i.reviewed_price,
-          notes: i.notes ?? null,
-        })),
+    mutationFn: async (payload: { product_ids: string[]; notes?: string | null }) => {
+      const res = await api.put<{ data: PriceAlertReview[] }>("/price-reviews", {
+        product_ids: payload.product_ids,
+        notes: payload.notes ?? null,
       });
       return res.data ?? [];
     },
@@ -142,12 +130,44 @@ export function useAbruptPriceChanges(params?: { days?: number; thresholdPct?: n
   return useQuery({
     queryKey: ["abrupt-price-changes", days, thresholdPct],
     queryFn: async () => {
-      const res = await api.get<{ data: AbruptChangeRow[] }>("/price-alerts/abrupt-changes", {
+      const res = await api.get<{ data: AbruptChangeRow[] }>("/price-analysis/changes", {
         days,
         threshold_pct: thresholdPct,
       });
       return res.data ?? [];
     },
     staleTime: 60_000,
+  });
+}
+
+/** Histórico de preço de um produto (mais antigo primeiro). */
+export function usePriceHistory(productId: string | null) {
+  return useQuery({
+    queryKey: ["price-history", productId],
+    enabled: !!productId,
+    queryFn: async () => {
+      const res = await api.get<{ data: AbruptChangeRow[] }>(`/supplier-products/${productId}/price-history`);
+      return res.data ?? [];
+    },
+  });
+}
+
+export interface PriceAlertNotifyResult {
+  alerts_evaluated: number;
+  notifications_created: number;
+  alerts_skipped: number;
+}
+
+/** Notifica os gestores dos alertas altos (a API evita repetir em 24h). */
+export function useNotifyPriceAlerts() {
+  return useMutation({
+    mutationFn: async (params: { minSuppliers: number; highPct: number; mediumPct: number }) => {
+      const res = await api.post<{ data: PriceAlertNotifyResult }>("/price-analysis/notify", {
+        min_suppliers: params.minSuppliers,
+        high_pct: params.highPct,
+        medium_pct: params.mediumPct,
+      });
+      return res.data;
+    },
   });
 }

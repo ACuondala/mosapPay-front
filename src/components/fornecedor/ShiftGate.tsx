@@ -29,12 +29,11 @@ import {
 import { toast } from "sonner";
 import { useAuth } from "@/hooks/useAuth";
 import { usePosShift, PosShiftSession } from "@/hooks/usePosShift";
+import { getErrorMessage } from "@/integrations/api/client";
 import { formatDistanceToNow } from "date-fns";
 import { pt } from "date-fns/locale";
 
 interface ShiftGateProps {
-  supplierId: string;
-  supplierName?: string;
   onShiftReady: (s: PosShiftSession) => void;
   /** Há uma venda em curso agora (carrinho, a processar, PIN/OTP) — bloqueia
    * o fecho explícito do turno enquanto for true (ver requestClose abaixo).
@@ -46,13 +45,13 @@ interface ShiftGateProps {
 }
 
 const ShiftGate = ({
-  supplierId,
   onShiftReady,
   saleInProgress = false,
   children,
 }: ShiftGateProps) => {
-  const { shift, seller, terminals, loadingOptions, open, close } =
-    usePosShift(supplierId);
+  const { shift, seller, terminals, loadingOptions, loadError, reload, open, close } =
+    usePosShift();
+  const freeTerminals = terminals.filter((t) => !t.busy_by);
   const { clearSession } = useAuth();
   const [selectedPosId, setSelectedPosId] = useState<string>("");
   const [busy, setBusy] = useState(false);
@@ -66,9 +65,9 @@ const ShiftGate = ({
   // Pré-selecciona quando só há um terminal disponível — o vendedor ainda
   // tem de confirmar clicando "Iniciar turno".
   useEffect(() => {
-    if (terminals.length === 1 && !selectedPosId)
-      setSelectedPosId(terminals[0].id);
-  }, [terminals, selectedPosId]);
+    if (freeTerminals.length === 1 && !selectedPosId)
+      setSelectedPosId(freeTerminals[0].id);
+  }, [freeTerminals, selectedPosId]);
 
   const handleStart = async () => {
     if (!selectedPosId) return;
@@ -76,8 +75,9 @@ const ShiftGate = ({
     setError(null);
     try {
       await open(selectedPosId);
-    } catch (e: any) {
-      setError(e?.message || "Falha ao abrir turno");
+    } catch (e) {
+      setError(getErrorMessage(e));
+      setSelectedPosId("");
     } finally {
       setBusy(false);
     }
@@ -88,8 +88,8 @@ const ShiftGate = ({
     try {
       await close();
       toast.success("Turno fechado");
-    } catch (e: any) {
-      toast.error(e?.message || "Erro ao fechar");
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     } finally {
       setBusy(false);
       setCloseConfirmOpen(false);
@@ -174,6 +174,28 @@ const ShiftGate = ({
               A carregar terminais disponíveis…
             </p>
           </>
+        ) : loadError ? (
+          <>
+            <div className="bg-destructive/10 rounded-full p-3 w-fit mx-auto">
+              <AlertTriangle className="h-6 w-6 text-destructive" />
+            </div>
+            <h2 className="text-lg font-bold font-heading">
+              Não foi possível abrir o terminal
+            </h2>
+            <p className="text-sm text-muted-foreground">{loadError}</p>
+            <div className="flex gap-2">
+              <Button className="flex-1" onClick={() => void reload()}>
+                Tentar novamente
+              </Button>
+              <Button
+                variant="outline"
+                className="flex-1"
+                onClick={() => clearSession("/auth?profile=fornecedor")}
+              >
+                Sair
+              </Button>
+            </div>
+          </>
         ) : error ? (
           <>
             <div className="bg-destructive/10 rounded-full p-3 w-fit mx-auto">
@@ -186,10 +208,10 @@ const ShiftGate = ({
             <div className="flex gap-2">
               <Button
                 className="flex-1"
-                onClick={handleStart}
-                disabled={!selectedPosId || busy}
+                onClick={() => setError(null)}
+                disabled={busy}
               >
-                Tentar novamente
+                Escolher terminal
               </Button>
               <Button
                 variant="outline"
@@ -230,8 +252,9 @@ const ShiftGate = ({
               Escolha o seu terminal
             </h2>
             <p className="text-sm text-muted-foreground">
-              Olá, {seller.full_name}. Seleccione o terminal POS onde vai
-              trabalhar hoje.
+              Olá, {seller.full_name}. Seleccione o terminal POS
+              {seller.store_name ? ` da loja ${seller.store_name}` : ""} onde
+              vai trabalhar hoje.
             </p>
             <Select value={selectedPosId} onValueChange={setSelectedPosId}>
               <SelectTrigger>
@@ -239,9 +262,10 @@ const ShiftGate = ({
               </SelectTrigger>
               <SelectContent>
                 {terminals.map((t) => (
-                  <SelectItem key={t.id} value={t.id}>
+                  <SelectItem key={t.id} value={t.id} disabled={!!t.busy_by}>
                     {t.pos_code}
                     {t.label ? ` — ${t.label}` : ""}
+                    {t.busy_by ? ` (em uso por ${t.busy_by})` : ""}
                   </SelectItem>
                 ))}
               </SelectContent>

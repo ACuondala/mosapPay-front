@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { Camera, Save, Building2, MapPin, Phone, Mail, FileText, Loader2 } from "lucide-react";
 import { compressImage } from "@/lib/imageCompression";
 import { useProvinceMunicipalities } from "@/hooks/useProvinceMunicipalities";
+import PageHeader from "@/components/PageHeader";
 
 interface Supplier {
   id: string;
@@ -134,10 +135,7 @@ const FornecedorPerfil = () => {
 
   return (
     <div className="space-y-6 max-w-2xl">
-      <div>
-        <h1 className="text-2xl font-heading font-bold">Perfil da Empresa</h1>
-        <p className="text-sm text-muted-foreground">Configure as informações da sua empresa</p>
-      </div>
+      <PageHeader title="Perfil da Empresa" description="Configure as informações da sua empresa" icon={Building2} />
 
       {/* Logo */}
       <Card>

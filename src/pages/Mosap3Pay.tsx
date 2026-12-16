@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import {
   CreditCard,
   Store,
@@ -17,117 +18,119 @@ import {
   Smartphone,
   Shield,
   Settings,
-  ShieldCheck,
+  type LucideIcon,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api, fetchAllApiPages } from "@/integrations/api/client";
+import { suppliersApi } from "@/integrations/api/suppliers";
+import { SUPPLIERS_KEY } from "@/components/fornecedores/keys";
 import {
   usePriceAnalysis,
   usePriceAlertReviews,
 } from "@/hooks/usePriceAnalysis";
 
+interface RecentSale {
+  id: string;
+  farmer_name: string | null;
+  sale_code: string;
+  created_at: string;
+  total: number | string;
+  payment_status: string;
+}
+
 const Mosap3Pay = () => {
-  const [stats, setStats] = useState({
-    suppliers: 0,
-    products: 0,
-    posTerminals: 0,
-    totalSales: 0,
-    totalRevenue: 0,
-    pendingPayments: 0,
+  // Fornecedores, produtos e terminais: totais da API (/suppliers/summary),
+  // a mesma cache da página de fornecedores.
+  const { data: summary, isLoading: summaryLoading } = useQuery({
+    queryKey: [...SUPPLIERS_KEY, "summary"],
+    queryFn: suppliersApi.summary,
   });
-  const [recentSales, setRecentSales] = useState<any[]>([]);
+
+  const [sales, setSales] = useState({ totalSales: 0, totalRevenue: 0, pendingPayments: 0 });
+  const [recentSales, setRecentSales] = useState<RecentSale[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Vendas: endpoints antigos (/pos-sale). Isoladas, para uma falha aqui não
+  // deixar os outros cards a zero.
   useEffect(() => {
-    const fetchStats = async () => {
+    let cancelled = false;
+    const fetchSales = async () => {
       setLoading(true);
-      const [suppliersRes, productsRes, posRes, salesData, recentRes] =
-        await Promise.all([
-          api.get<{ meta: { total: number } }>("/supplier", { per_page: 1 }),
-          api.get<{ meta: { total: number } }>("/supplier-product", {
-            per_page: 1,
-          }),
-          api.get<{ meta: { total: number } }>("/supplier-po", { per_page: 1 }),
-          fetchAllApiPages<{ total: number | string; payment_status: string }>(
-            "/pos-sale",
-            {},
-          ),
-          api.get<{ data: any[] }>("/pos-sale", {
-            order_by: "created_at",
-            order_dir: "desc",
-            per_page: 5,
-          }),
+      try {
+        const [salesData, recentRes] = await Promise.all([
+          fetchAllApiPages<{ total: number | string; payment_status: string }>("/pos-sale", {}),
+          api.get<{ data: RecentSale[] }>("/pos-sale", { order_by: "created_at", order_dir: "desc", per_page: 5 }),
         ]);
-
-      const totalRevenue = salesData.reduce(
-        (sum, s) => sum + Number(s.total || 0),
-        0,
-      );
-      const pendingPayments = salesData.filter(
-        (s) => s.payment_status === "pendente",
-      ).length;
-
-      setStats({
-        suppliers: suppliersRes.meta?.total || 0,
-        products: productsRes.meta?.total || 0,
-        posTerminals: posRes.meta?.total || 0,
-        totalSales: salesData.length,
-        totalRevenue,
-        pendingPayments,
-      });
-
-      setRecentSales(recentRes.data || []);
-      setLoading(false);
+        if (cancelled) return;
+        setSales({
+          totalSales: salesData.length,
+          totalRevenue: salesData.reduce((sum, s) => sum + Number(s.total || 0), 0),
+          pendingPayments: salesData.filter((s) => s.payment_status === "pendente").length,
+        });
+        setRecentSales(recentRes.data || []);
+      } catch {
+        // Sem vendas disponíveis: os cards ficam a 0.
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     };
-    fetchStats();
+    fetchSales();
+    return () => { cancelled = true; };
   }, []);
+
+  const pendingSuppliers = summary?.by_status.pendente ?? 0;
 
   const statCards = [
     {
       icon: Store,
+      // Só empresas aprovadas (ativas).
       label: "Fornecedores",
-      value: stats.suppliers,
+      value: summary?.by_status.ativo ?? 0,
+      hint: pendingSuppliers > 0 ? `${pendingSuppliers} por aprovar` : undefined,
       color: "text-info",
-      link: "/mosap3pay/fornecedores",
+      link: "/mosap3pay/fornecedores?status=ativo",
+      loading: summaryLoading,
     },
     {
       icon: Package,
       label: "Produtos",
-      value: stats.products,
+      value: summary?.products ?? 0,
       color: "text-success",
       link: "/mosap3pay/fornecedores",
+      loading: summaryLoading,
     },
     {
       icon: Monitor,
       label: "Terminais POS",
-      value: stats.posTerminals,
+      value: summary?.pos ?? 0,
       color: "text-accent-foreground",
       link: "/mosap3pay/fornecedores",
+      loading: summaryLoading,
     },
     {
       icon: ShoppingCart,
       label: "Vendas Totais",
-      value: stats.totalSales,
+      value: sales.totalSales,
       color: "text-warning",
       link: "/mosap3pay/vendas",
     },
     {
       icon: TrendingUp,
       label: "Receita Total",
-      value: `${stats.totalRevenue.toLocaleString("pt-AO")} Kz`,
+      value: `${sales.totalRevenue.toLocaleString("pt-AO")} Kz`,
       color: "text-primary",
       link: "/mosap3pay/vendas",
     },
     {
       icon: AlertTriangle,
       label: "Pagamentos Pendentes",
-      value: stats.pendingPayments,
+      value: sales.pendingPayments,
       color: "text-destructive",
       link: "/mosap3pay/vendas",
     },
-  ];
+  ] as Array<{ icon: typeof Store; label: string; value: string | number; color: string; link: string; hint?: string; loading?: boolean }>;
 
   return (
     <div className="space-y-6">
@@ -153,12 +156,16 @@ const Mosap3Pay = () => {
       {/* Stats */}
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
         {statCards.map((s) => (
-          <Link key={s.label} to={s.link}>
-            <Card className="hover:border-primary/50 transition-colors cursor-pointer">
-              <CardContent className="p-4 text-center">
-                <s.icon className={`h-5 w-5 mx-auto mb-1 ${s.color}`} />
-                <p className="text-xl font-bold">{loading ? "..." : s.value}</p>
+          <Link key={s.label} to={s.link} className="block h-full">
+            <Card className="h-full hover:border-primary/50 transition-colors cursor-pointer">
+              <CardContent className="flex h-full min-h-[118px] flex-col items-center justify-center p-4 text-center">
+                <s.icon className={`h-5 w-5 mb-1 ${s.color}`} />
+                <p className="text-xl font-bold leading-tight truncate max-w-full">{(s.loading ?? loading) ? "..." : s.value}</p>
                 <p className="text-[10px] text-muted-foreground">{s.label}</p>
+                {/* Linha reservada em todos os cards, para ficarem da mesma altura. */}
+                <p className={`mt-0.5 h-3.5 text-[10px] font-medium ${s.hint ? "text-warning" : "invisible"}`} aria-hidden={!s.hint}>
+                  {s.hint ?? "—"}
+                </p>
               </CardContent>
             </Card>
           </Link>
@@ -279,7 +286,7 @@ function PriceAlertsBanner() {
 // Grelha de funcionalidades agrupada por área
 // ----------------------------------------------------------------------------
 type FeatureCard = {
-  icon: any;
+  icon: LucideIcon;
   label: string;
   desc: string;
   to: string;
@@ -336,13 +343,6 @@ const FEATURE_GROUPS: FeatureGroup[] = [
         desc: "Existências por loja com alertas de mínimo",
         to: "/mosap3pay/stock",
         color: "text-success",
-      },
-      {
-        icon: ShieldCheck,
-        label: "Aprovação de Fornecedores",
-        desc: "Validar candidaturas pendentes",
-        to: "/mosap3pay/fornecedores/aprovacoes",
-        color: "text-primary",
       },
     ],
   },

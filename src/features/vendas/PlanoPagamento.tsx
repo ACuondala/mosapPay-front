@@ -10,7 +10,7 @@ interface Props {
   venda: VendaDto;
   /** Pede o PIN da próxima parcela (valor sugerido pelo servidor). */
   onPagar: () => void;
-  /** Cancelar só existe antes do 1.º pagamento. */
+  /** Cancela a venda em aberto (as parcelas pagas são estornadas). */
   onCancelar?: () => void;
   aProcessar?: boolean;
   className?: string;
@@ -21,6 +21,7 @@ const ROTULO_PAGAMENTO: Record<EstadoPagamento, string> = {
   em_curso: "A aguardar PIN",
   pago: "Pago",
   falhado: "Não pago",
+  expirado: "Sem resposta",
 };
 
 function diasAte(iso: string | null): number | null {
@@ -30,8 +31,8 @@ function diasAte(iso: string | null): number | null {
 
 /**
  * Plano de pagamento parcelar: progresso, próxima parcela, transacções que
- * restam hoje e histórico. As regras (50.000 Kz por transacção, 3 por dia,
- * prazo de 7 dias) vêm do servidor; aqui só se mostram.
+ * restam hoje e histórico. As regras (valor por transacção, transacções e
+ * valor por dia, prazo) vêm do servidor; aqui só se mostram.
  */
 export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, className }: Props) {
   const { plano } = venda;
@@ -39,7 +40,9 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
   const percentagem = venda.total > 0 ? Math.round((venda.pago / venda.total) * 100) : 0;
   const dias = diasAte(venda.prazo);
   const pagamentos = [...venda.pagamentos].reverse();
-  const podePagarHoje = plano.aceita_pagamentos && limites.restantes_hoje > 0 && !plano.pedido_em_curso;
+  const aberta = venda.estado === "pendente" || venda.estado === "parcial";
+  const valorRestanteHoje = limites.valor_restante_hoje;
+  const podePagarHoje = plano.aceita_pagamentos && !plano.pedido_em_curso;
 
   return (
     <section className={cn("space-y-4", className)} aria-label="Plano de pagamento">
@@ -52,14 +55,20 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
         <EstadoVendaBadge estado={venda.estado} />
       </div>
 
-      {venda.estado === "em_atraso" && (
+      {venda.estado === "expirada" && (
         <div className="flex gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
           <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
           <p>
-            Venda em atraso. O produtor não pode fazer novas compras até pagar o que falta. Pode continuar a
-            pagar esta venda.
+            Venda expirada sem pagamento completo. Os produtos voltaram ao stock e as parcelas pagas são devolvidas ao
+            saldo do produtor.
           </p>
         </div>
+      )}
+
+      {venda.estado === "cancelada" && (
+        <p className="rounded-md border bg-muted p-3 text-sm text-muted-foreground">
+          Venda cancelada{venda.motivo_cancelamento ? `: ${venda.motivo_cancelamento}` : ""}.
+        </p>
       )}
 
       <div className="space-y-2">
@@ -80,7 +89,7 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
         </dl>
       </div>
 
-      {plano.aceita_pagamentos && (
+      {aberta && (
         <div className="space-y-3 rounded-md border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span>
@@ -109,13 +118,18 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
             </Button>
           ) : (
             <p className="text-sm text-muted-foreground">
-              O produtor já fez {limites.max_transaccoes_dia} transacções hoje. Pode continuar a pagar amanhã.
+              {limites.restantes_hoje <= 0
+                ? `O produtor já fez ${limites.max_transaccoes_dia} transacções hoje. Pode continuar a pagar amanhã.`
+                : valorRestanteHoje !== undefined && valorRestanteHoje <= 0
+                  ? "O produtor atingiu o valor máximo de pagamentos de hoje. Pode continuar a pagar amanhã."
+                  : "Não é possível pedir uma parcela agora."}
             </p>
           )}
 
           <p className="text-xs text-muted-foreground">
-            Cada transacção vai até {formatKz(limites.max_por_transaccao)}.
-            {!venda.produtos_entregues && " Os produtos são entregues após o 1.º pagamento."}
+            Cada transacção vai até {formatKz(limites.max_por_transaccao)}
+            {limites.valor_maximo_dia ? `; até ${formatKz(limites.valor_maximo_dia)} por dia` : ""}.
+            {!venda.produtos_entregues && " Os produtos são entregues quando a venda estiver totalmente paga."}
           </p>
         </div>
       )}
@@ -123,7 +137,7 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
       {venda.estado === "pago" && (
         <p className="flex items-center gap-2 rounded-md border border-emerald-600/30 bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
           <CheckCircle2 className="h-4 w-4" />
-          Pagamento concluído. Factura {venda.factura.numero ?? "(a emitir)"} concluída.
+          Pagamento concluído. Produtos entregues. Factura {venda.factura.numero ?? "(a emitir)"}.
         </p>
       )}
 
@@ -139,13 +153,14 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
                 <span className="flex items-center gap-1 text-xs">
                   {p.estado === "pago" ? (
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : p.estado === "falhado" ? (
+                  ) : p.estado === "falhado" || p.estado === "expirado" ? (
                     <XCircle className="h-3.5 w-3.5 text-destructive" />
                   ) : (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   )}
                   {ROTULO_PAGAMENTO[p.estado]}
                   {p.estado === "falhado" && p.mensagem ? ` — ${p.mensagem}` : ""}
+                  {p.estorno ? ` · estorno ${p.estorno}` : ""}
                 </span>
               </li>
             ))}
@@ -164,7 +179,7 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
           Factura: {venda.factura.numero ?? "a emitir"}
           {venda.produtos_entregues && " · Produtos entregues"}
         </span>
-        {onCancelar && venda.estado === "pendente" && venda.pago === 0 && !plano.pedido_em_curso && (
+        {onCancelar && aberta && !plano.pedido_em_curso && (
           <Button variant="ghost" size="sm" onClick={onCancelar} disabled={aProcessar}>
             Cancelar venda
           </Button>

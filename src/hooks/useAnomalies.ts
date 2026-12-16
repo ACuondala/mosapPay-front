@@ -1,7 +1,6 @@
-import { useEffect, useState, useCallback } from "react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
 import { api } from "@/integrations/api/client";
-import { useAuth } from "@/hooks/useAuth";
-import { resolveScope, type ResolvedScope } from "@/lib/farmerScope";
 
 export type AnomalyType = "duplicado" | "saldo_negativo" | "valor_fora_escalao" | "telefone_partilhado" | "bi_partilhado";
 
@@ -9,15 +8,44 @@ export interface Anomaly {
   anomaly_type: AnomalyType;
   severity: "alta" | "media" | "baixa";
   anomaly_key: string;
+  farmer_id: string;
   farmer_code: string;
   farmer_name: string;
+  province_id: string | null;
   province: string | null;
   municipality: string | null;
   school: string | null;
-  details: Record<string, any>;
+  details: {
+    group_size?: number;
+    phone?: string;
+    bi?: string;
+    recebido?: number;
+    gasto?: number;
+    saldo?: number;
+    same_birth_date?: boolean;
+  };
   related_codes: string[];
   resolved: boolean;
+  resolved_as: string | null;
   resolved_notes: string | null;
+  resolved_by: string | null;
+  resolved_at: string | null;
+}
+
+export interface AnomaliesResponse {
+  data: Anomaly[];
+  meta: {
+    current_page: number;
+    last_page: number;
+    per_page: number;
+    total: number;
+    from: number | null;
+    to: number | null;
+    /** Escalões de incentivo esperados (Kz). */
+    tiers: number[];
+  };
+  counts: Record<AnomalyType, number>;
+  provinces: { id: string; name: string }[];
 }
 
 export const ANOMALY_LABELS: Record<AnomalyType, string> = {
@@ -31,78 +59,47 @@ export const ANOMALY_LABELS: Record<AnomalyType, string> = {
 interface UseAnomaliesParams {
   includeResolved: boolean;
   type?: AnomalyType | "all";
-  province?: string | "all";
+  provinceId?: string | "all";
   search?: string;
   page: number;
   perPage: number;
 }
 
+/**
+ * Anomalias dos agricultores: a API detecta (sobre os agricultores visíveis
+ * ao utilizador, com cache), filtra e pagina. O front só mostra.
+ */
 export function useAnomalies(params: UseAnomaliesParams) {
-  const { includeResolved, type, province, search, page, perPage } = params;
-  const { user, roles } = useAuth();
-  const [data, setData] = useState<Anomaly[]>([]);
-  const [total, setTotal] = useState(0);
-  const [counts, setCounts] = useState<Record<string, number>>({});
-  const [provinces, setProvinces] = useState<string[]>([]);
-  const [scope, setScope] = useState<ResolvedScope | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshIndex, setRefreshIndex] = useState(0);
+  const { includeResolved, type, provinceId, search, page, perPage } = params;
+  const qc = useQueryClient();
 
-  const refresh = useCallback(() => setRefreshIndex((i) => i + 1), []);
+  const query = useQuery({
+    queryKey: ["farmer-anomalies", { includeResolved, type, provinceId, search, page, perPage }],
+    queryFn: () =>
+      api.get<AnomaliesResponse>("/farmer-anomalies", {
+        include_resolved: includeResolved ? 1 : 0,
+        type: type && type !== "all" ? type : undefined,
+        province_id: provinceId && provinceId !== "all" ? provinceId : undefined,
+        search: search || undefined,
+        page,
+        per_page: perPage,
+      }),
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
 
-  useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      if (!user) return;
-      setLoading(true);
-      setError(null);
-      try {
-        const sc = await resolveScope(user.id, roles);
-        if (cancelled) return;
-        setScope(sc);
-        // A detecção (duplicados, telefone/BI partilhados) precisa de ver
-        // todos os produtores de uma vez — só a resposta final vem paginada
-        // do back, já filtrada por tipo/província/pesquisa.
-        // /rpc/invoke embrulha sempre o retorno do RPC num {data: ...} — como
-        // detect_farmer_anomalies devolve por si só um objecto {data, meta,
-        // counts, provinces}, o resultado real vem em res.data.data, não em
-        // res.data directamente.
-        const res = await api.post<{
-          data: {
-            data: Anomaly[];
-            meta: { total: number };
-            counts: Record<string, number>;
-            provinces: string[];
-          };
-        }>("/rpc/invoke", {
-          name: "detect_farmer_anomalies",
-          params: {
-            p_scope: sc.scope,
-            p_provinces: sc.provinces,
-            p_ecas: sc.ecas,
-            p_include_resolved: includeResolved,
-            p_type: type && type !== "all" ? type : null,
-            p_province: province && province !== "all" ? province : null,
-            p_search: search || null,
-            p_page: page,
-            p_per_page: perPage,
-          },
-        });
-        if (cancelled) return;
-        setData(res.data?.data ?? []);
-        setTotal(res.data?.meta?.total ?? 0);
-        setCounts(res.data?.counts ?? {});
-        setProvinces(res.data?.provinces ?? []);
-      } catch (e: any) {
-        if (!cancelled) setError(e?.message ?? "Erro ao carregar anomalias");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    load();
-    return () => { cancelled = true; };
-  }, [user, roles, includeResolved, type, province, search, page, perPage, refreshIndex]);
+  const refresh = useCallback(() => qc.invalidateQueries({ queryKey: ["farmer-anomalies"] }), [qc]);
 
-  return { data, total, counts, provinces, scope, loading, error, refresh };
+  return {
+    data: query.data?.data ?? [],
+    meta: query.data?.meta,
+    total: query.data?.meta.total ?? 0,
+    counts: query.data?.counts ?? ({} as Partial<Record<AnomalyType, number>>),
+    provinces: query.data?.provinces ?? [],
+    tiers: query.data?.meta.tiers ?? [],
+    loading: query.isLoading,
+    fetching: query.isFetching,
+    error: query.error ? (query.error as Error).message : null,
+    refresh,
+  };
 }

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Smartphone, Search, Download, Pencil, History, Loader2 } from "lucide-react";
-import { useQuery } from "@tanstack/react-query";
-import { api, fetchAllApiPages } from "@/integrations/api/client";
-import { useServerTableApi } from "@/hooks/useServerTableApi";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { getErrorMessage } from "@/integrations/api/client";
+import { lookupsApi } from "@/integrations/api/lookups";
+import { simCardsApi, SIM_STATUSES, type ApiSimCard, type SimCardParams, type SimStatus } from "@/integrations/api/simCards";
 import { useDebouncedValue } from "@/hooks/useServerTable";
+import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -13,34 +15,10 @@ import { Badge } from "@/components/ui/badge";
 import { SimStatusBadge } from "@/components/cartoes-sim/SimStatusBadge";
 import { EditarSimStatusDialog } from "@/components/cartoes-sim/EditarSimStatusDialog";
 import { SimStatusHistoryDrawer } from "@/components/cartoes-sim/SimStatusHistoryDrawer";
-import { SIM_STATUSES } from "@/lib/reconciliation";
 
-type Farmer = {
-  id: string;
-  code: string;
-  full_name: string;
-  phone: string | null;
-  province: string | null;
-  municipality: string | null;
-  school: string | null;
-  sim_status: string | null;
-  sim_status_updated_at: string | null;
-  sim_status_source: string | null;
-};
-
-type SimKpis = {
-  activo: number;
-  pendente: number;
-  pre_activo: number;
-  pre_desactivado: number;
-  desactivado: number;
-  barrado: number;
-  removido: number;
-  desconhecido: number;
-};
+type Farmer = ApiSimCard;
 
 const PAGE_SIZE = 50;
-const SEARCH_COLUMNS = ["full_name", "phone", "code", "bi"];
 
 const Mosap3PayCartoesSim = () => {
   const [search, setSearch] = useState("");
@@ -51,80 +29,80 @@ const Mosap3PayCartoesSim = () => {
   const [history, setHistory] = useState<Farmer | null>(null);
   const [exporting, setExporting] = useState(false);
 
-  const debSearch = useDebouncedValue(search, 350);
+  const debSearch = useDebouncedValue(search.trim(), 350);
 
   useEffect(() => { setPage(1); }, [debSearch, statusFilter, provFilter]);
 
-  const filters = useMemo(
+  const params: SimCardParams = useMemo(
     () => ({
-      sim_status: statusFilter === "all" ? undefined : statusFilter,
-      province: provFilter === "all" ? undefined : provFilter,
+      search: debSearch || undefined,
+      sim_status: statusFilter === "all" ? undefined : (statusFilter as SimStatus),
+      province_id: provFilter === "all" ? undefined : provFilter,
     }),
-    [statusFilter, provFilter]
+    [debSearch, statusFilter, provFilter]
   );
 
-  const { rows, total, isLoading, refetch, isFetching } = useServerTableApi<Farmer>({
-    endpoint: "farmer",
-    page,
-    pageSize: PAGE_SIZE,
-    search: debSearch,
-    searchColumns: SEARCH_COLUMNS,
-    filters,
-    sort: "sim_status_updated_at:desc",
-    params: { include_removed: true },
+  // Lista, pesquisa e contagens por estado vêm da API (já filtradas pelo acesso do utilizador).
+  const listQuery = useQuery({
+    queryKey: ["sim-cards", params, page],
+    queryFn: () => simCardsApi.list({ ...params, page, per_page: PAGE_SIZE }),
+    placeholderData: keepPreviousData,
   });
 
-  // KPIs do servidor (1 query agregada)
-  const kpisQuery = useQuery({
-    queryKey: ["farmers-sim-kpis"],
-    staleTime: 60_000,
-    queryFn: async () => {
-      const res = await api.get<{ data: SimKpis }>("/rpc/farmers/sim-kpis");
-      return res.data;
-    },
-  });
-
-  // Lista de províncias (1 query distinta)
   const provincesQuery = useQuery({
-    queryKey: ["farmers-distinct-provinces"],
+    queryKey: ["lookup-provinces"],
     staleTime: 5 * 60_000,
-    queryFn: async () => {
-      const res = await api.get<{ data: string[] }>("/farmers/distinct-provinces");
-      return res.data || [];
-    },
+    queryFn: lookupsApi.provinces,
   });
 
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const provinces = provincesQuery.data || [];
+  const rows = listQuery.data?.data ?? [];
+  const total = listQuery.data?.meta.total ?? 0;
+  const totalPages = listQuery.data?.meta.last_page ?? 1;
+  const isLoading = listQuery.isLoading;
+  const isFetching = listQuery.isFetching;
+  const provinces = provincesQuery.data ?? [];
 
   const exportCsv = async () => {
     setExporting(true);
     try {
-      const term = debSearch.trim();
-      const all = await fetchAllApiPages<Farmer>("/farmer", {
-        sim_status: statusFilter === "all" ? undefined : statusFilter,
-        province: provFilter === "all" ? undefined : provFilter,
-        search: term || undefined,
-        search_columns: term ? SEARCH_COLUMNS.join(",") : undefined,
-        include_removed: true,
-      });
-      const header = ["Código", "Nome", "Telefone", "Província", "Município", "Escola", "Estado SIM", "Última alteração", "Fonte"];
+      const all: Farmer[] = [];
+      let current = 1;
+      let last = 1;
+      do {
+        const res = await simCardsApi.list({ ...params, page: current, per_page: 100 });
+        all.push(...res.data);
+        last = res.meta.last_page;
+        current++;
+      } while (current <= last);
+      const header = ["Código", "Nome", "Telefone", "Província", "Município", "ECA", "Estado SIM", "Última alteração", "Fonte"];
       const csv = [header, ...all.map((r) => [
-        r.code, r.full_name, r.phone || "", r.province || "", r.municipality || "", r.school || "",
-        r.sim_status || "Desconhecido",
+        r.code, r.full_name, r.phone || "", r.province || "", r.municipality || "", r.eca || "",
+        r.sim_status,
         r.sim_status_updated_at ? new Date(r.sim_status_updated_at).toLocaleString("pt-AO") : "",
         r.sim_status_source || "",
       ])].map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
-      const blob = new Blob([`﻿${csv}`], { type: "text/csv;charset=utf-8" });
+      const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a"); a.href = url; a.download = `cartoes_sim_${Date.now()}.csv`; a.click();
       URL.revokeObjectURL(url);
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     } finally {
       setExporting(false);
     }
   };
 
-  const counts = kpisQuery.data || { activo: 0, pendente: 0, pre_activo: 0, pre_desactivado: 0, desactivado: 0, barrado: 0, removido: 0, desconhecido: 0 };
+  const summary = listQuery.data?.summary;
+  const counts = {
+    activo: summary?.["Activo"] ?? 0,
+    pendente: summary?.["Pendente"] ?? 0,
+    pre_activo: summary?.["Pré activo"] ?? 0,
+    pre_desactivado: summary?.["Pré desactivado"] ?? 0,
+    desactivado: summary?.["Desactivado"] ?? 0,
+    barrado: summary?.["Barrado"] ?? 0,
+    removido: summary?.["Removido"] ?? 0,
+    desconhecido: summary?.["Desconhecido"] ?? 0,
+  };
 
   const KPI = ({ label, value, status }: { label: string; value: number; status: string }) => (
     <Card>
@@ -138,7 +116,7 @@ const Mosap3PayCartoesSim = () => {
     </Card>
   );
 
-  const onSaved = () => { refetch(); kpisQuery.refetch(); };
+  const onSaved = () => { listQuery.refetch(); };
 
   return (
     <div className="container mx-auto p-4 sm:p-6 space-y-6">
@@ -191,7 +169,7 @@ const Mosap3PayCartoesSim = () => {
             <SelectTrigger><SelectValue placeholder="Província" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">Todas as províncias</SelectItem>
-              {provinces.map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
+              {provinces.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
             </SelectContent>
           </Select>
         </CardContent>
@@ -212,7 +190,7 @@ const Mosap3PayCartoesSim = () => {
                       <TableHead>Telefone</TableHead>
                       <TableHead>Nome</TableHead>
                       <TableHead>Província / Município</TableHead>
-                      <TableHead>Escola</TableHead>
+                      <TableHead>ECA</TableHead>
                       <TableHead>Estado SIM</TableHead>
                       <TableHead>Última alteração</TableHead>
                       <TableHead className="text-right">Acções</TableHead>
@@ -227,7 +205,7 @@ const Mosap3PayCartoesSim = () => {
                           {r.province || "—"}<br />
                           <span className="text-muted-foreground">{r.municipality || "—"}</span>
                         </TableCell>
-                        <TableCell className="text-xs">{r.school || "—"}</TableCell>
+                        <TableCell className="text-xs">{r.eca || "—"}</TableCell>
                         <TableCell>
                           <SimStatusBadge status={r.sim_status} />
                           {r.sim_status_source && (
@@ -301,7 +279,8 @@ const Mosap3PayCartoesSim = () => {
         onSaved={onSaved}
       />
       <SimStatusHistoryDrawer
-        farmerCode={history?.code || null}
+        farmerId={history?.id || null}
+        farmerCode={history?.code}
         farmerName={history?.full_name}
         open={!!history}
         onOpenChange={(v) => !v && setHistory(null)}

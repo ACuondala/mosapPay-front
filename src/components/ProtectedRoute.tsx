@@ -25,6 +25,11 @@ const ProtectedRoute = () => {
     return <Navigate to="/fornecedor/pos/venda" replace />;
   }
 
+  // A conta do fornecedor também não usa o backoffice: tem o seu portal.
+  if (hasRole("fornecedor")) {
+    return <Navigate to="/fornecedor" replace />;
+  }
+
   return <Outlet />;
 };
 

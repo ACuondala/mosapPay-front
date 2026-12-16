@@ -43,8 +43,7 @@ import RevisaoInferencias from "@/pages/RevisaoInferencias";
 import RelatorioSnapshots from "@/pages/RelatorioSnapshots";
 import Mosap3Pay from "@/pages/Mosap3Pay";
 import Mosap3PayFornecedores from "@/pages/Mosap3PayFornecedores";
-import Mosap3PayFornecedoresPendentes from "@/pages/Mosap3PayFornecedoresPendentes";
-import Mosap3PayPOS from "@/pages/Mosap3PayPOS";
+import Notificacoes from "@/pages/Notificacoes";
 import Mosap3PayVendas from "@/pages/Mosap3PayVendas";
 import Mosap3PayPainelVendas from "@/pages/Mosap3PayPainelVendas";
 import Mosap3PayRelatorios from "@/pages/Mosap3PayRelatorios";
@@ -61,12 +60,10 @@ import Mosap3PayOcorrencias from "@/pages/Mosap3PayOcorrencias";
 import FornecedorAuth from "@/pages/fornecedor/FornecedorAuth";
 import FornecedorLayout from "@/components/fornecedor/FornecedorLayout";
 import FornecedorDashboard from "@/pages/fornecedor/FornecedorDashboard";
-import FornecedorProdutos from "@/pages/fornecedor/FornecedorProdutos";
 import FornecedorPOS from "@/pages/fornecedor/FornecedorPOS";
 import FornecedorPOSVenda from "@/pages/fornecedor/FornecedorPOSVenda";
 import FornecedorVendas from "@/pages/fornecedor/FornecedorVendas";
 import FornecedorFacturas from "@/pages/fornecedor/FornecedorFacturas";
-import FornecedorStock from "@/pages/fornecedor/FornecedorStock";
 import FornecedorCatalogo from "@/pages/fornecedor/FornecedorCatalogo";
 
 import FornecedorPerfil from "@/pages/fornecedor/FornecedorPerfil";
@@ -122,6 +119,7 @@ const App = () => (
               {/* Acesso livre a todos os perfis */}
               <Route path="/" element={<Dashboard />} />
               <Route path="/perfil" element={<MeuPerfil />} />
+              <Route path="/notificacoes" element={<Notificacoes />} />
               <Route path="/agricultores" element={<Agricultores />} />
               <Route path="/agricultores/:id" element={<FarmerProfile />} />
               <Route path="/cartoes-id" element={<CartoesId />} />
@@ -139,17 +137,19 @@ const App = () => (
               <Route path="/patec" element={<Patec />} />
               <Route path="/mosap3pay" element={<Mosap3Pay />} />
               <Route path="/mosap3pay/fornecedores" element={<Mosap3PayFornecedores />} />
-              <Route path="/mosap3pay/fornecedores/aprovacoes" element={<RoleGuard allowedRoles={["admin"]}><Mosap3PayFornecedoresPendentes /></RoleGuard>} />
-              <Route path="/mosap3pay/pos" element={<Mosap3PayPOS />} />
+              {/* A aprovação faz-se na página de fornecedores (filtro Pendente). */}
+              <Route path="/mosap3pay/fornecedores/aprovacoes" element={<Navigate to="/mosap3pay/fornecedores?status=pendente" replace />} />
+              {/* O backoffice só consulta: vende-se no portal do fornecedor. */}
+              <Route path="/mosap3pay/pos" element={<Navigate to="/mosap3pay/vendas" replace />} />
               <Route path="/mosap3pay/vendas" element={<Mosap3PayVendas />} />
               <Route path="/mosap3pay/painel-vendas" element={<Mosap3PayPainelVendas />} />
-              <Route path="/mosap3pay/relatorios" element={<Mosap3PayRelatorios />} />
+              <Route path="/mosap3pay/relatorios" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]} permission="reports.view"><Mosap3PayRelatorios /></RoleGuard>} />
               <Route path="/mosap3pay/facturas" element={<Mosap3PayFacturas />} />
               <Route path="/mosap3pay/facturas/:id" element={<Mosap3PayFacturaDetalhe />} />
               <Route path="/mosap3pay/notas-credito" element={<Mosap3PayNotasCredito />} />
               <Route path="/mosap3pay/stock" element={<Mosap3PayStock />} />
-              <Route path="/mosap3pay/analise-precos" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]}><Mosap3PayAnalisePrecos /></RoleGuard>} />
-              <Route path="/mosap3pay/auditoria" element={<Mosap3PayAuditLogs />} />
+              <Route path="/mosap3pay/analise-precos" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]} permission="suppliers.view"><Mosap3PayAnalisePrecos /></RoleGuard>} />
+              <Route path="/mosap3pay/auditoria" element={<RoleGuard allowedRoles={["admin"]} permission="audit.view"><Mosap3PayAuditLogs /></RoleGuard>} />
               <Route path="/mosap3pay/configuracoes" element={<Mosap3PayConfiguracoes />} />
               <Route path="/mosap3pay/reconciliacao" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]}><Mosap3PayReconciliacao /></RoleGuard>} />
               <Route path="/mosap3pay/cartoes-sim" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]}><Mosap3PayCartoesSim /></RoleGuard>} />
@@ -181,9 +181,9 @@ const App = () => (
           <Route path="/fornecedor" element={<FornecedorLayout />}>
             <Route index element={<FornecedorDashboard />} />
             <Route path="catalogo" element={<FornecedorCatalogo />} />
-            <Route path="produtos" element={<Navigate to="/fornecedor/catalogo?tab=produtos" replace />} />
-            <Route path="stock" element={<Navigate to="/fornecedor/catalogo?tab=stock" replace />} />
-            <Route path="precos" element={<Navigate to="/fornecedor/catalogo?tab=stock" replace />} />
+            <Route path="produtos" element={<Navigate to="/fornecedor/catalogo" replace />} />
+            <Route path="stock" element={<Navigate to="/fornecedor/catalogo" replace />} />
+            <Route path="precos" element={<Navigate to="/fornecedor/catalogo" replace />} />
             <Route path="pos" element={<FornecedorPOS />} />
             <Route path="pos/venda" element={<FornecedorPOSVenda />} />
             <Route path="vendas" element={<FornecedorVendas />} />

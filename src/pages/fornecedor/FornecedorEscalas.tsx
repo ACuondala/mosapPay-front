@@ -1,448 +1,194 @@
 import { useEffect, useMemo, useState } from "react";
-import { useOutletContext } from "react-router-dom";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  startOfMonth,
-  endOfMonth,
-  startOfWeek,
-  endOfWeek,
-  eachDayOfInterval,
-  addMonths,
-  subMonths,
-  format,
-  isSameMonth,
-  isToday,
-  isBefore,
-  startOfDay,
+  addMonths, eachDayOfInterval, endOfMonth, endOfWeek, format, isSameMonth, startOfMonth, startOfWeek, subMonths,
 } from "date-fns";
 import { pt } from "date-fns/locale";
-import { api } from "@/integrations/api/client";
-import { Card, CardContent } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/components/ui/dialog";
-import {
-  ChevronLeft,
-  ChevronRight,
-  CalendarDays,
-  CalendarCheck2,
-  Loader2,
-  Trash2,
-} from "lucide-react";
+import { CalendarCheck2, CalendarDays, ChevronLeft, ChevronRight, Loader2, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import PageHeader from "@/components/PageHeader";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ErrorState } from "@/components/ui/error-state";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { ConfirmDialog, Field } from "@/components/fornecedores/shared";
+import { PORTAL_KEY } from "@/components/fornecedores/catalogSource";
+import { getErrorMessage, getFieldErrors } from "@/integrations/api/client";
+import { supplierPortalApi, type PortalSchedule, type PortalScheduleCalendar } from "@/integrations/api/supplierPortal";
+import { cn } from "@/lib/utils";
 
-interface StoreOption {
-  id: string;
-  name: string;
-  status: string;
-}
+const WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+const ALL_STORES = "all";
+const KEY = [...PORTAL_KEY, "schedules"] as const;
 
-interface Seller {
-  id: string;
-  full_name: string;
-  is_active: boolean;
-  store_id: string | null;
-}
-
-interface ScheduleEntry {
-  id: string;
+type Draft = {
+  id: string | null;
   seller_id: string;
-  seller_name: string | null;
   work_date: string;
   start_time: string;
   end_time: string;
-  note: string | null;
-  color: string | null;
-}
+  note: string;
+  color: string;
+  editable: boolean;
+};
 
-const COLOR_PALETTE = [
-  "#3B82F6",
-  "#F97316",
-  "#10B981",
-  "#8B5CF6",
-  "#EC4899",
-  "#F59E0B",
-  "#14B8A6",
-  "#EF4444",
-];
+/**
+ * Escalas dos vendedores: clicar num dia (de hoje em diante) cria a escala
+ * desse dia; clicar numa escala abre-a. O calendário, os vendedores que se
+ * podem escalar, a cor sugerida e todas as regras (dias passados, uma por
+ * vendedor e dia, horas) vêm da API (GET/POST/PATCH/DELETE
+ * /supplier-portal/schedules).
+ */
+export default function FornecedorEscalas() {
+  const [month, setMonth] = useState(() => new Date());
+  const [storeId, setStoreId] = useState(ALL_STORES);
+  const [draft, setDraft] = useState<Draft | null>(null);
 
-function colorForSeller(sellerId: string): string {
-  let hash = 0;
-  for (let i = 0; i < sellerId.length; i++)
-    hash = (hash * 31 + sellerId.charCodeAt(i)) >>> 0;
-  return COLOR_PALETTE[hash % COLOR_PALETTE.length];
-}
+  const gridStart = startOfWeek(startOfMonth(month), { weekStartsOn: 1 });
+  const gridEnd = endOfWeek(endOfMonth(month), { weekStartsOn: 1 });
+  const from = format(gridStart, "yyyy-MM-dd");
+  const to = format(gridEnd, "yyyy-MM-dd");
+  const days = useMemo(() => eachDayOfInterval({ start: gridStart, end: gridEnd }), [from, to]); // eslint-disable-line react-hooks/exhaustive-deps
 
-const emptyForm = () => ({
-  id: null as string | null,
-  seller_id: "",
-  work_date: "",
-  start_time: "08:00",
-  end_time: "17:00",
-  note: "",
-  color: "",
-});
+  const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
+    queryKey: [...KEY, from, to, storeId],
+    queryFn: () => supplierPortalApi.schedules({ from, to, store_id: storeId === ALL_STORES ? undefined : storeId }),
+    placeholderData: keepPreviousData,
+  });
 
-const WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+  const today = data?.meta.today ?? format(new Date(), "yyyy-MM-dd");
+  const canManage = !!data?.meta.can_manage;
+  const sellers = data?.sellers ?? [];
 
-const FornecedorEscalas = () => {
-  const { supplier } = useOutletContext<{ supplier: { id: string } }>();
-  const [stores, setStores] = useState<StoreOption[]>([]);
-  const [storeId, setStoreId] = useState<string>("");
-  const [sellers, setSellers] = useState<Seller[]>([]);
-  const [schedules, setSchedules] = useState<ScheduleEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [currentMonth, setCurrentMonth] = useState(() => new Date());
-
-  const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState(emptyForm());
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-
-  // Lojas do fornecedor
-  useEffect(() => {
-    if (!supplier?.id) return;
-    api
-      .get<{ data: StoreOption[] }>("/supplier-store", {
-        supplier_id: supplier.id,
-        order_by: "name",
-        per_page: 999,
-      })
-      .then((res) => {
-        const rows = res.data || [];
-        setStores(rows);
-        setStoreId((prev) => prev || rows[0]?.id || "");
-      })
-      .catch(() => setStores([]));
-  }, [supplier?.id]);
-
-  const gridStart = useMemo(
-    () => startOfWeek(startOfMonth(currentMonth), { weekStartsOn: 1 }),
-    [currentMonth],
-  );
-  const gridEnd = useMemo(
-    () => endOfWeek(endOfMonth(currentMonth), { weekStartsOn: 1 }),
-    [currentMonth],
-  );
-  const days = useMemo(
-    () => eachDayOfInterval({ start: gridStart, end: gridEnd }),
-    [gridStart, gridEnd],
-  );
-
-  // Vendedores activos da loja seleccionada
-  useEffect(() => {
-    if (!supplier?.id || !storeId) {
-      setSellers([]);
-      return;
-    }
-    api
-      .get<{ data: Seller[] }>("/supplier-seller", {
-        supplier_id: supplier.id,
-        store_id: storeId,
-        per_page: 999,
-      })
-      .then((res) => setSellers((res.data || []).filter((s) => s.is_active)))
-      .catch(() => setSellers([]));
-  }, [supplier?.id, storeId]);
-
-  const load = () => {
-    const sellerIds = sellers.map((s) => s.id);
-    if (sellerIds.length === 0) {
-      setSchedules([]);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    api
-      .get<{ data: ScheduleEntry[] }>("/supplier-seller-schedule", {
-        seller_id_in: sellerIds.join(","),
-        work_date_gte: format(gridStart, "yyyy-MM-dd"),
-        work_date_lte: format(gridEnd, "yyyy-MM-dd"),
-        per_page: 999,
-      })
-      .then((res) => setSchedules(res.data || []))
-      .catch(() => setSchedules([]))
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(load, [sellers, gridStart, gridEnd]);
-
-  const schedulesByDay = useMemo(() => {
-    const map = new Map<string, ScheduleEntry[]>();
-    for (const s of schedules) {
-      const key = s.work_date;
-      if (!map.has(key)) map.set(key, []);
-      map.get(key)!.push(s);
-    }
+  const byDay = useMemo(() => {
+    const map = new Map<string, PortalSchedule[]>();
+    for (const s of data?.data ?? []) map.set(s.work_date, [...(map.get(s.work_date) ?? []), s]);
     return map;
-  }, [schedules]);
+  }, [data]);
 
-  // Última cor usada por vendedor — sugestão ao criar uma nova escala.
-  const lastColorBySeller = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of schedules) if (s.color) map.set(s.seller_id, s.color);
-    return map;
-  }, [schedules]);
-
-  const openNewFor = (day: Date) => {
-    if (isBefore(startOfDay(day), startOfDay(new Date()))) {
-      toast.error("Não é possível criar escala para dias anteriores");
+  const openDay = (date: string) => {
+    if (!canManage || date < today) return;
+    if (sellers.length === 0) {
+      toast.error(storeId === ALL_STORES ? "Não tem vendedores ativos: crie-os em Vendedores." : "Esta loja não tem vendedores ativos.");
       return;
     }
-    setForm({ ...emptyForm(), work_date: format(day, "yyyy-MM-dd") });
-    setModalOpen(true);
+    setDraft({ id: null, seller_id: "", work_date: date, start_time: "08:00", end_time: "17:00", note: "", color: "", editable: true });
   };
 
-  const openEdit = (entry: ScheduleEntry) => {
-    setForm({
-      id: entry.id,
-      seller_id: entry.seller_id,
-      work_date: entry.work_date,
-      start_time: entry.start_time.slice(0, 5),
-      end_time: entry.end_time.slice(0, 5),
-      note: entry.note || "",
-      color: entry.color || colorForSeller(entry.seller_id),
-    });
-    setModalOpen(true);
-  };
-
-  const handleSellerChange = (sellerId: string) => {
-    setForm((f) => ({
-      ...f,
-      seller_id: sellerId,
-      color:
-        f.color || lastColorBySeller.get(sellerId) || colorForSeller(sellerId),
-    }));
-  };
-
-  const save = async () => {
-    if (!form.seller_id) {
-      toast.error("Seleccione o vendedor");
-      return;
-    }
-    if (!form.work_date) {
-      toast.error("Indique a data");
-      return;
-    }
-    if (!form.start_time || !form.end_time) {
-      toast.error("Indique a hora de entrada e de saída");
-      return;
-    }
-    if (form.start_time >= form.end_time) {
-      toast.error("A hora de entrada tem de ser antes da hora de saída");
-      return;
-    }
-    // Ao criar (não ao editar): impede escolher um vendedor que já tem
-    // escala neste dia — a lista já o marca como indisponível, isto é a
-    // segunda camada, para o caso de chegar aqui de outra forma.
-    if (!form.id) {
-      const already = (schedulesByDay.get(form.work_date) || []).find(
-        (e) => e.seller_id === form.seller_id,
-      );
-      if (already) {
-        toast.error(
-          `${already.seller_name} já tem uma escala neste dia (${already.start_time.slice(0, 5)}-${already.end_time.slice(0, 5)}). Edite essa escala em vez de criar outra.`,
-        );
-        return;
-      }
-    }
-    setSaving(true);
-    try {
-      const payload = {
-        seller_id: form.seller_id,
-        work_date: form.work_date,
-        start_time: form.start_time,
-        end_time: form.end_time,
-        note: form.note.trim() || null,
-        color: form.color || colorForSeller(form.seller_id),
-      };
-      if (form.id) {
-        await api.patch("/supplier-seller-schedule/" + form.id, payload);
-      } else {
-        await api.post("/supplier-seller-schedule", payload);
-      }
-      toast.success("Escala guardada");
-      setModalOpen(false);
-      load();
-    } catch (e: any) {
-      toast.error(e.message || "Erro ao guardar escala");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const remove = async () => {
-    if (!form.id) return;
-    setDeleting(true);
-    try {
-      await api.delete("/supplier-seller-schedule/" + form.id);
-      toast.success("Escala removida");
-      setModalOpen(false);
-      load();
-    } catch (e: any) {
-      toast.error(e.message || "Erro ao remover escala");
-    } finally {
-      setDeleting(false);
-    }
-  };
-
-  const monthLabel = format(currentMonth, "MMMM 'de' yyyy", { locale: pt });
-
-  // Escala de uma data já passada é histórico — só consulta, sem editar/remover.
-  const isPastEntry = form.work_date
-    ? isBefore(
-        startOfDay(new Date(form.work_date + "T00:00:00")),
-        startOfDay(new Date()),
-      )
-    : false;
+  const openEntry = (entry: PortalSchedule) => setDraft({
+    id: entry.id,
+    seller_id: entry.seller_id ?? "",
+    work_date: entry.work_date,
+    start_time: entry.start_time,
+    end_time: entry.end_time,
+    note: entry.note ?? "",
+    color: entry.color ?? "",
+    editable: entry.editable,
+  });
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <h1 className="text-2xl font-bold font-heading flex items-center gap-2">
-            <CalendarDays className="h-6 w-6 text-primary" /> Escalas
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Defina os turnos agendados dos vendedores de cada loja.
-          </p>
-        </div>
-        {stores.length > 1 && (
+      <PageHeader
+        title="Escalas"
+        description={canManage ? "Clique num dia do calendário para escalar um vendedor. Clique numa escala para a alterar." : "Os turnos agendados dos vendedores."}
+        icon={CalendarDays}
+        actions={(data?.stores.length ?? 0) > 1 && (
           <div className="w-56">
             <Select value={storeId} onValueChange={setStoreId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Seleccionar loja" />
-              </SelectTrigger>
+              <SelectTrigger aria-label="Loja"><SelectValue /></SelectTrigger>
               <SelectContent>
-                {stores.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.name}
-                  </SelectItem>
-                ))}
+                <SelectItem value={ALL_STORES}>Todas as lojas</SelectItem>
+                {data?.stores.map((s) => <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
         )}
-      </div>
+      />
 
-      {!storeId ? (
-        <Card>
-          <CardContent className="py-10 text-center text-muted-foreground">
-            Crie primeiro uma loja em "Lojas".
-          </CardContent>
-        </Card>
-      ) : sellers.length === 0 ? (
-        <Card>
-          <CardContent className="py-10 text-center text-muted-foreground">
-            Sem vendedores activos nesta loja.
-          </CardContent>
-        </Card>
+      {isError ? (
+        <ErrorState title="Não foi possível carregar as escalas" description={getErrorMessage(error)} onRetry={() => refetch()} />
       ) : (
         <Card>
           <CardContent className="p-4">
-            <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={() => setCurrentMonth((m) => subMonths(m, 1))}
-                >
+                <Button variant="outline" size="icon" aria-label="Mês anterior" onClick={() => setMonth((m) => subMonths(m, 1))}>
                   <ChevronLeft className="h-4 w-4" />
                 </Button>
-                <h2 className="text-lg font-heading font-bold capitalize min-w-[180px]">
-                  {monthLabel}
-                </h2>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  onClick={() => setCurrentMonth((m) => addMonths(m, 1))}
-                >
+                <h2 className="min-w-[180px] text-lg font-bold capitalize">{format(month, "MMMM 'de' yyyy", { locale: pt })}</h2>
+                <Button variant="outline" size="icon" aria-label="Mês seguinte" onClick={() => setMonth((m) => addMonths(m, 1))}>
                   <ChevronRight className="h-4 w-4" />
                 </Button>
+                {isFetching && !isLoading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />}
               </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setCurrentMonth(new Date())}
-              >
-                <CalendarCheck2 className="h-4 w-4 mr-1.5" /> Hoje
+              <Button variant="outline" size="sm" onClick={() => setMonth(new Date())}>
+                <CalendarCheck2 className="mr-1.5 h-4 w-4" /> Hoje
               </Button>
             </div>
 
-            {loading ? (
-              <div className="py-16 text-center text-muted-foreground">
-                <Loader2 className="h-6 w-6 animate-spin inline mr-2" />A
-                carregar…
-              </div>
+            {canManage && !isLoading && sellers.length === 0 && (
+              <p className="mb-3 rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm">
+                {storeId === ALL_STORES ? "Ainda não tem vendedores ativos: crie-os em Vendedores para os poder escalar." : "Esta loja não tem vendedores ativos."}
+              </p>
+            )}
+
+            {isLoading ? (
+              <div className="py-16 text-center text-muted-foreground"><Loader2 className="mr-2 inline h-6 w-6 animate-spin" />A carregar…</div>
             ) : (
-              <div className="border rounded-lg overflow-hidden">
+              <div className="overflow-hidden rounded-lg border">
                 <div className="grid grid-cols-7 bg-muted/50">
-                  {WEEKDAYS.map((d) => (
-                    <div
-                      key={d}
-                      className="text-center text-xs font-medium text-muted-foreground py-2 border-b"
-                    >
-                      {d}
-                    </div>
-                  ))}
+                  {WEEKDAYS.map((d) => <div key={d} className="border-b py-2 text-center text-xs font-medium text-muted-foreground">{d}</div>)}
                 </div>
                 <div className="grid grid-cols-7">
                   {days.map((day) => {
                     const key = format(day, "yyyy-MM-dd");
-                    const inMonth = isSameMonth(day, currentMonth);
-                    const isPast = isBefore(
-                      startOfDay(day),
-                      startOfDay(new Date()),
-                    );
-                    const entries = schedulesByDay.get(key) || [];
+                    const inMonth = isSameMonth(day, month);
+                    const past = key < today;
+                    const clickable = canManage && !past;
+                    const entries = byDay.get(key) ?? [];
                     return (
-                      <button
+                      <div
                         key={key}
-                        type="button"
-                        onClick={() => openNewFor(day)}
-                        className={`min-h-[96px] border-b border-r p-1.5 text-left align-top transition-colors ${isPast ? "cursor-default" : "hover:bg-accent/40"} ${inMonth ? "" : "bg-muted/20"}`}
+                        role={clickable ? "button" : undefined}
+                        tabIndex={clickable ? 0 : undefined}
+                        aria-label={clickable ? `Criar escala em ${format(day, "d 'de' MMMM", { locale: pt })}` : undefined}
+                        onClick={() => openDay(key)}
+                        onKeyDown={(e) => { if (clickable && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDay(key); } }}
+                        className={cn(
+                          "group relative min-h-[96px] border-b border-r p-1.5 text-left align-top transition-colors",
+                          !inMonth && "bg-muted/20",
+                          past && "bg-muted/30",
+                          clickable && "cursor-pointer hover:bg-accent/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary",
+                        )}
                       >
-                        <div
-                          className={`text-xs mb-1 ${isToday(day) ? "inline-flex items-center justify-center h-5 w-5 rounded-full bg-primary text-primary-foreground font-bold" : inMonth ? (isPast ? "text-muted-foreground/60" : "text-foreground") : "text-muted-foreground/50"}`}
-                        >
-                          {format(day, "d")}
+                        <div className="mb-1 flex items-center justify-between">
+                          <span className={cn(
+                            "text-xs",
+                            key === today ? "inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary font-bold text-primary-foreground"
+                              : !inMonth || past ? "text-muted-foreground/60" : "text-foreground",
+                          )}>
+                            {format(day, "d")}
+                          </span>
+                          {clickable && <Plus className="h-3.5 w-3.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" aria-hidden />}
                         </div>
                         <div className="space-y-1">
                           {entries.map((entry) => (
-                            <div
+                            <button
                               key={entry.id}
-                              role="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openEdit(entry);
-                              }}
-                              className="text-[10px] font-medium text-white rounded px-1.5 py-0.5 truncate"
-                              style={{
-                                backgroundColor:
-                                  entry.color ||
-                                  colorForSeller(entry.seller_id),
-                              }}
-                              title={`${entry.seller_name} · ${entry.start_time.slice(0, 5)}-${entry.end_time.slice(0, 5)}`}
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); openEntry(entry); }}
+                              className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[10px] font-medium text-white"
+                              style={{ backgroundColor: entry.color ?? "#3B82F6" }}
+                              title={`${entry.seller_name} · ${entry.start_time}–${entry.end_time}${entry.note ? ` · ${entry.note}` : ""}`}
                             >
-                              {entry.seller_name}
-                            </div>
+                              {entry.start_time} {entry.seller_name}
+                            </button>
                           ))}
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -452,158 +198,150 @@ const FornecedorEscalas = () => {
         </Card>
       )}
 
-      <Dialog open={modalOpen} onOpenChange={setModalOpen}>
-        <DialogContent>
+      <ScheduleDialog draft={draft} calendar={data} onClose={() => setDraft(null)} />
+    </div>
+  );
+}
+
+function ScheduleDialog({ draft, calendar, onClose }: { draft: Draft | null; calendar: PortalScheduleCalendar | undefined; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [form, setForm] = useState<Draft | null>(draft);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => { setForm(draft); setErrors({}); }, [draft]);
+
+  const sellers = calendar?.sellers ?? [];
+  const sameDay = (calendar?.data ?? []).filter((s) => form && s.work_date === form.work_date && s.id !== form.id);
+  const readOnly = !!form && !form.editable;
+
+  const set = <K extends keyof Draft>(field: K, value: Draft[K]) => {
+    setForm((f) => (f ? { ...f, [field]: value } : f));
+    setErrors(({ [field]: _removed, ...rest }) => rest);
+  };
+
+  const done = (message: string) => {
+    toast.success(message);
+    qc.invalidateQueries({ queryKey: KEY });
+    onClose();
+  };
+  const onError = (err: unknown) => {
+    const fields = getFieldErrors(err);
+    setErrors(fields);
+    if (Object.keys(fields).length === 0) toast.error(getErrorMessage(err));
+  };
+
+  const save = useMutation({
+    mutationFn: () => supplierPortalApi.saveSchedule({
+      seller_id: form!.seller_id,
+      work_date: form!.work_date,
+      start_time: form!.start_time,
+      end_time: form!.end_time,
+      note: form!.note.trim() || null,
+      color: form!.color || null,
+    }, form!.id ?? undefined),
+    onSuccess: () => done(form?.id ? "Escala alterada" : "Escala criada"),
+    onError,
+  });
+  const remove = useMutation({
+    mutationFn: () => supplierPortalApi.removeSchedule(form!.id!),
+    onSuccess: () => done("Escala removida"),
+    onError: (err) => { setConfirmDelete(false); onError(err); },
+  });
+
+  const busy = save.isPending || remove.isPending;
+  const canSave = !!form && !!form.seller_id && !!form.start_time && !!form.end_time && !busy;
+  const dateLabel = form ? format(new Date(`${form.work_date}T00:00:00`), "EEEE, d 'de' MMMM 'de' yyyy", { locale: pt }) : "";
+
+  return (
+    <>
+      <Dialog open={!!form} onOpenChange={(o) => !o && !busy && onClose()}>
+        <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              {form.id
-                ? isPastEntry
-                  ? "Escala (histórico)"
-                  : "Editar Escala"
-                : "Nova Escala"}
-            </DialogTitle>
+            <DialogTitle>{!form?.id ? "Nova escala" : readOnly ? "Escala" : "Alterar escala"}</DialogTitle>
+            <DialogDescription>{dateLabel}</DialogDescription>
           </DialogHeader>
-          {isPastEntry && (
-            <p className="text-xs bg-muted text-muted-foreground rounded-md px-3 py-2">
-              Esta escala já passou e não pode ser alterada nem removida — só
-              consulta.
-            </p>
+          {readOnly && (
+            <p className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">Esta escala já passou (ou não a pode alterar): só consulta.</p>
           )}
-          <div className="space-y-3">
-            <div>
-              <Label>Selecione o vendedor *</Label>
-              <Select
-                value={form.seller_id}
-                onValueChange={handleSellerChange}
-                disabled={isPastEntry}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Seleccionar vendedor" />
-                </SelectTrigger>
-                <SelectContent>
-                  {sellers.map((s) => {
-                    // Só ao criar (form.id vazio) — impede escolher alguém que
-                    // já tem escala neste dia, em vez de substituir em
-                    // silêncio (era o que acontecia antes).
-                    const existing = !form.id
-                      ? (schedulesByDay.get(form.work_date) || []).find(
-                          (e) => e.seller_id === s.id,
-                        )
-                      : undefined;
-                    return (
-                      <SelectItem key={s.id} value={s.id} disabled={!!existing}>
-                        {s.full_name}
-                        {existing &&
-                          ` — já escalado (${existing.start_time.slice(0, 5)}-${existing.end_time.slice(0, 5)})`}
-                      </SelectItem>
-                    );
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label>Data *</Label>
-              <Input
-                type="date"
-                value={form.work_date}
-                readOnly
-                disabled
-                className="disabled:opacity-100 disabled:cursor-not-allowed bg-muted"
-              />
-              <p className="text-xs text-muted-foreground mt-1">
-                Definida pelo dia seleccionado no calendário.
-              </p>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label>Hora de entrada *</Label>
-                <Input
-                  type="time"
-                  value={form.start_time}
-                  onChange={(e) =>
-                    setForm({ ...form, start_time: e.target.value })
-                  }
-                  disabled={isPastEntry}
-                />
-              </div>
-              <div>
-                <Label>Hora de saída *</Label>
-                <Input
-                  type="time"
-                  value={form.end_time}
-                  onChange={(e) =>
-                    setForm({ ...form, end_time: e.target.value })
-                  }
-                  disabled={isPastEntry}
-                />
-              </div>
-            </div>
-            <div>
-              <Label>Descrição</Label>
-              <Textarea
-                rows={2}
-                value={form.note}
-                onChange={(e) => setForm({ ...form, note: e.target.value })}
-                placeholder="Ex: Cobertura de fim-de-semana"
-                disabled={isPastEntry}
-              />
-            </div>
-            <div>
-              <Label>Cor do vendedor</Label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="color"
-                  value={form.color || "#3B82F6"}
-                  onChange={(e) => setForm({ ...form, color: e.target.value })}
-                  disabled={isPastEntry}
-                  className="h-9 w-14 rounded border cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                />
-                <span className="text-xs text-muted-foreground font-mono">
-                  {form.color || "#3B82F6"}
-                </span>
-              </div>
-            </div>
-          </div>
+          {form && (
+            <form id="schedule-form" className="grid gap-4 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); if (canSave && !readOnly) save.mutate(); }}>
+              <Field label="Vendedor" required error={errors.seller_id} className="sm:col-span-2">
+                <Select
+                  value={form.seller_id}
+                  disabled={readOnly}
+                  onValueChange={(v) => {
+                    if (!v) return;
+                    set("seller_id", v);
+                    if (!form.color || !form.id) set("color", sellers.find((s) => s.id === v)?.color ?? "");
+                  }}
+                >
+                  <SelectTrigger aria-label="Vendedor"><SelectValue placeholder="Selecione o vendedor" /></SelectTrigger>
+                  <SelectContent>
+                    {sellers.map((s) => {
+                      const busyDay = sameDay.find((e) => e.seller_id === s.id);
+                      return (
+                        <SelectItem key={s.id} value={s.id} disabled={!!busyDay}>
+                          {s.name}{busyDay ? ` — já escalado (${busyDay.start_time}–${busyDay.end_time})` : ""}
+                        </SelectItem>
+                      );
+                    })}
+                    {form.id && form.seller_id && !sellers.some((s) => s.id === form.seller_id) && (
+                      <SelectItem value={form.seller_id} disabled>Vendedor desativado</SelectItem>
+                    )}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Hora de entrada" htmlFor="schedule-start" required error={errors.start_time}>
+                <Input id="schedule-start" type="time" value={form.start_time} disabled={readOnly} onChange={(e) => set("start_time", e.target.value)} />
+              </Field>
+              <Field label="Hora de saída" htmlFor="schedule-end" required error={errors.end_time}>
+                <Input id="schedule-end" type="time" value={form.end_time} disabled={readOnly} onChange={(e) => set("end_time", e.target.value)} />
+              </Field>
+              <Field label="Descrição" htmlFor="schedule-note" error={errors.note} className="sm:col-span-2">
+                <Textarea id="schedule-note" rows={2} maxLength={500} value={form.note} disabled={readOnly} placeholder="Ex.: cobertura de fim de semana" onChange={(e) => set("note", e.target.value)} />
+              </Field>
+              <Field label="Cor" htmlFor="schedule-color" error={errors.color} hint="Sugerida pela última escala do vendedor">
+                <div className="flex items-center gap-2">
+                  <input
+                    id="schedule-color"
+                    type="color"
+                    value={form.color || "#3B82F6"}
+                    disabled={readOnly}
+                    onChange={(e) => set("color", e.target.value.toUpperCase())}
+                    className="h-9 w-14 cursor-pointer rounded border disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                  <span className="font-mono text-xs text-muted-foreground">{form.color || "automática"}</span>
+                </div>
+              </Field>
+              {errors.work_date && <p className="text-sm text-destructive sm:col-span-2">{errors.work_date}</p>}
+            </form>
+          )}
           <DialogFooter className="flex items-center sm:justify-between">
-            {form.id && !isPastEntry ? (
-              <Button
-                variant="ghost"
-                className="text-destructive hover:text-destructive"
-                onClick={remove}
-                disabled={deleting || saving}
-              >
-                {deleting ? (
-                  <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />
-                ) : (
-                  <Trash2 className="h-4 w-4 mr-1.5" />
-                )}
-                Remover
+            {form?.id && !readOnly ? (
+              <Button variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setConfirmDelete(true)} disabled={busy}>
+                <Trash2 className="mr-1.5 h-4 w-4" /> Remover
               </Button>
-            ) : (
-              <span />
-            )}
+            ) : <span />}
             <div className="flex gap-2">
-              <Button
-                variant="outline"
-                onClick={() => setModalOpen(false)}
-                disabled={saving || deleting}
-              >
-                {isPastEntry ? "Fechar" : "Cancelar"}
-              </Button>
-              {!isPastEntry && (
-                <Button onClick={save} disabled={saving || deleting}>
-                  {saving && (
-                    <Loader2 className="h-4 w-4 mr-1.5 animate-spin" />
-                  )}
-                  Guardar
+              <Button variant="outline" onClick={onClose} disabled={busy}>{readOnly ? "Fechar" : "Cancelar"}</Button>
+              {!readOnly && (
+                <Button type="submit" form="schedule-form" disabled={!canSave}>
+                  {save.isPending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Guardar
                 </Button>
               )}
             </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+      <ConfirmDialog
+        open={confirmDelete}
+        title="Remover a escala?"
+        description={form ? `A escala de ${sellers.find((s) => s.id === form.seller_id)?.name ?? "este vendedor"} neste dia é removida.` : ""}
+        pending={remove.isPending}
+        onConfirm={() => remove.mutate()}
+        onCancel={() => setConfirmDelete(false)}
+      />
+    </>
   );
-};
-
-export default FornecedorEscalas;
+}

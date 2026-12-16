@@ -8,7 +8,7 @@ import { getErrorMessage } from "@/integrations/api/client";
 import { farmersApi, type ApiFarmer, type ApiMunicipality, type FarmerFilters } from "@/integrations/api/farmers";
 import { lookupsApi } from "@/integrations/api/lookups";
 import type { ApiProvince } from "@/integrations/api/auth";
-import { patecsApi, type PatecAssignTarget, type PatecDistributeResult, type PatecSummary } from "@/integrations/api/patecs";
+import { patecsApi, type PatecAssignTarget, type PatecDistributeResult, type PatecRegionCounts, type PatecSummary } from "@/integrations/api/patecs";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -125,6 +125,9 @@ const Patec = () => {
   const [regionValues, setRegionValues] = useState<string[]>([]);
   const [regionPatecId, setRegionPatecId] = useState<string>("");
   const [regionConfirmOpen, setRegionConfirmOpen] = useState(false);
+  // Produtores (do âmbito do utilizador) por região; null = a carregar ou indisponível
+  const [regionCounts, setRegionCounts] = useState<PatecRegionCounts | null>(null);
+  const [regionCountsLoading, setRegionCountsLoading] = useState(false);
 
   const [assignReport, setAssignReport] = useState<AssignReport | null>(null);
 
@@ -313,15 +316,37 @@ const Patec = () => {
     }
   };
 
+  useEffect(() => {
+    if (!regionDialogOpen) return;
+    let cancelled = false;
+    setRegionCountsLoading(true);
+    patecsApi.regions()
+      .then((counts) => { if (!cancelled) setRegionCounts(counts); })
+      .catch(() => { if (!cancelled) setRegionCounts(null); })
+      .finally(() => { if (!cancelled) setRegionCountsLoading(false); });
+    return () => { cancelled = true; };
+  }, [regionDialogOpen]);
+
   const regionOptions = useMemo(() => {
+    const counts = regionCounts
+      ? regionScope === "provincia" ? regionCounts.provinces : regionScope === "municipio" ? regionCounts.municipalities : regionCounts.ecas
+      : null;
     const list: { id: string; name: string; hint?: string }[] =
       regionScope === "provincia"
         ? provinces.map((p) => ({ id: p.id, name: p.name }))
         : regionScope === "municipio"
           ? municipalities.map((m) => ({ id: m.id, name: m.name, hint: provinces.find((p) => p.id === m.province_id)?.name }))
           : provinces.flatMap((p) => (p.ecas ?? []).map((e) => ({ id: e.id, name: e.name, hint: p.name })));
-    return [...list].sort((a, b) => a.name.localeCompare(b.name));
-  }, [regionScope, provinces, municipalities]);
+    // Sem contagens (erro), nada fica bloqueado: o back-end recusa as regiões vazias.
+    return list
+      .map((o) => ({ ...o, count: counts ? counts[o.id] ?? 0 : null }))
+      .sort((a, b) => Number(b.count !== 0) - Number(a.count !== 0) || a.name.localeCompare(b.name));
+  }, [regionScope, provinces, municipalities, regionCounts]);
+
+  const selectableRegions = regionOptions.filter((o) => o.count !== 0);
+  const regionFarmers = regionCounts
+    ? regionOptions.filter((o) => regionValues.includes(o.id)).reduce((sum, o) => sum + (o.count ?? 0), 0)
+    : null;
 
   const regionLabel = regionScope === "provincia" ? "Províncias" : regionScope === "municipio" ? "Municípios" : "Escolas";
 
@@ -1035,27 +1060,44 @@ const Patec = () => {
 
             <div className="space-y-2">
               <label className="text-xs font-medium text-muted-foreground">Seleccionar {regionLabel.toLowerCase()}</label>
-              {regionOptions.length === 0 ? (
+              {regionCountsLoading ? (
+                <p className="text-xs text-muted-foreground flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> A contar produtores por região...</p>
+              ) : regionOptions.length === 0 ? (
                 <p className="text-xs text-muted-foreground italic">Sem dados disponíveis.</p>
+              ) : selectableRegions.length === 0 ? (
+                <p className="text-xs text-muted-foreground italic">Não há produtores no seu âmbito em nenhuma {regionScope === "escola" ? "escola" : regionScope === "municipio" ? "município" : "província"}.</p>
               ) : (() => {
-                const allSelected = regionOptions.every((o) => regionValues.includes(o.id));
+                const allSelected = selectableRegions.every((o) => regionValues.includes(o.id));
                 return (
                   <div className="border rounded-lg max-h-64 overflow-y-auto divide-y">
                     <div className="flex items-center gap-2 p-2 bg-muted/30 sticky top-0">
-                      <Checkbox checked={allSelected} onCheckedChange={() => setRegionValues(allSelected ? [] : regionOptions.map((o) => o.id))} aria-label="Seleccionar todos" />
-                      <span className="text-xs font-medium">Seleccionar todos ({regionOptions.length})</span>
+                      <Checkbox checked={allSelected} onCheckedChange={() => setRegionValues(allSelected ? [] : selectableRegions.map((o) => o.id))} aria-label="Seleccionar todos" />
+                      <span className="text-xs font-medium">Seleccionar todos com produtores ({selectableRegions.length})</span>
                     </div>
-                    {regionOptions.map((opt) => (
-                      <label key={opt.id} className="flex items-center gap-2 p-2 hover:bg-muted/40 cursor-pointer text-sm">
-                        <Checkbox
-                          checked={regionValues.includes(opt.id)}
-                          onCheckedChange={() => setRegionValues((prev) => prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id])}
-                          aria-label={opt.name}
-                        />
-                        <span className="flex-1">{opt.name}</span>
-                        {opt.hint && <span className="text-[10px] text-muted-foreground">{opt.hint}</span>}
-                      </label>
-                    ))}
+                    {regionOptions.map((opt) => {
+                      const empty = opt.count === 0;
+                      return (
+                        <label
+                          key={opt.id}
+                          className={cn("flex items-center gap-2 p-2 text-sm", empty ? "opacity-50 cursor-not-allowed" : "hover:bg-muted/40 cursor-pointer")}
+                          title={empty ? "Sem produtores no seu âmbito" : undefined}
+                        >
+                          <Checkbox
+                            checked={regionValues.includes(opt.id)}
+                            disabled={empty}
+                            onCheckedChange={() => setRegionValues((prev) => prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id])}
+                            aria-label={opt.name}
+                          />
+                          <span className="flex-1">{opt.name}</span>
+                          {opt.hint && <span className="text-[10px] text-muted-foreground">{opt.hint}</span>}
+                          {opt.count !== null && (
+                            <span className="text-xs tabular-nums text-muted-foreground min-w-16 text-right whitespace-nowrap">
+                              {empty ? "sem produtores" : opt.count.toLocaleString("pt-AO")}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
                   </div>
                 );
               })()}
@@ -1077,8 +1119,12 @@ const Patec = () => {
           </div>
           <DialogFooter className="border-t pt-3">
             <Button variant="outline" onClick={() => setRegionDialogOpen(false)} disabled={saving}>Cancelar</Button>
-            <Button onClick={() => setRegionConfirmOpen(true)} disabled={saving || !regionPatecId || regionValues.length === 0}>
-              {saving ? (<><Loader2 className="w-4 h-4 mr-1 animate-spin" />A atribuir...</>) : `Atribuir a ${regionValues.length} ${regionLabel.toLowerCase()}`}
+            <Button onClick={() => setRegionConfirmOpen(true)} disabled={saving || !regionPatecId || regionValues.length === 0 || regionFarmers === 0}>
+              {saving
+                ? (<><Loader2 className="w-4 h-4 mr-1 animate-spin" />A atribuir...</>)
+                : regionFarmers !== null
+                  ? `Atribuir a ${regionFarmers.toLocaleString("pt-AO")} produtor(es)`
+                  : `Atribuir a ${regionValues.length} ${regionLabel.toLowerCase()}`}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1092,8 +1138,10 @@ const Patec = () => {
               <div className="space-y-2 text-sm text-muted-foreground">
                 <p>
                   Vai atribuir <strong className="text-foreground">{patecById.get(regionPatecId)?.code || "—"}</strong> a todos os produtores de{" "}
-                  <strong className="text-foreground">{regionValues.length}</strong> {regionLabel.toLowerCase()} seleccionada(s).
+                  <strong className="text-foreground">{regionValues.length}</strong> {regionLabel.toLowerCase()} seleccionada(s)
+                  {regionFarmers !== null && <> (<strong className="text-foreground">{regionFarmers.toLocaleString("pt-AO")}</strong> produtor(es))</>}.
                 </p>
+                <p className="text-xs">Quem já tem o pacote fica igual.</p>
                 <p className="text-xs">Esta acção pode ser revertida individualmente em cada produtor.</p>
               </div>
             </AlertDialogDescription>

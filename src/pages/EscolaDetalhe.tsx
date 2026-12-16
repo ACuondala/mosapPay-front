@@ -1,37 +1,48 @@
+import { useEffect, useState, type ReactNode } from "react";
 import { useParams, Link } from "react-router-dom";
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Loader2, Search } from "lucide-react";
-import { motion } from "framer-motion";
-import { ArrowLeft, MapPin, User, Users, Sprout, Droplets, Sun, Wheat, CheckCircle2, AlertTriangle, Plus, ClipboardEdit, AlertCircle, Camera, X, Send, FileText, Printer, ChevronLeft, ChevronRight } from "lucide-react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowLeft, MapPin, User, Users, Sprout, Droplets, Sun, Wheat, CheckCircle2, AlertTriangle, Plus,
+  ClipboardEdit, AlertCircle, X, Send, FileText, Printer, ChevronLeft, ChevronRight, Search, Loader2,
+  Phone, CircleDashed,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
-import { phaseOrder, type ProductionPhase, type FarmerTracking } from "@/data/escolasData";
-import { useSchoolDetail } from "@/hooks/useSchoolDetail";
-import { api, getErrorMessage } from "@/integrations/api/client";
-import { toast } from "@/hooks/use-toast";
-import { useFinancialSummary } from "@/hooks/useFinancialSummary";
+import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/ui/error-state";
+import { EmptyState } from "@/components/ui/empty-state";
 import { FinancialSummaryCards } from "@/components/FinancialSummaryCards";
 import {
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbLink,
-  BreadcrumbList,
-  BreadcrumbPage,
-  BreadcrumbSeparator,
+  Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
+import { toast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/useAuth";
+import { useDebouncedValue } from "@/hooks/useServerTable";
+import { ApiError, getErrorMessage, getFieldErrors } from "@/integrations/api/client";
+import {
+  ECAS_KEY, ECA_STATUS_LABELS, ISSUE_SEVERITIES, ISSUE_TYPES, PARCEL_CULTURES, PRODUCTION_PHASES,
+  TRACKING_LABELS, TRACKING_STATUSES, ecasApi,
+  type EcaFarmer, type EcaPhaseInput, type ProductionPhase, type TrackingStatus,
+} from "@/integrations/api/ecas";
 
-const phaseIcons: Record<ProductionPhase, any> = {
+const PAGE_SIZE = 25;
+const fmt = (n: number) => n.toLocaleString("pt-AO");
+const fmtHa = (n: number) => `${n.toLocaleString("pt-AO", { maximumFractionDigits: 2 })} ha`;
+const fmtDate = (d: string | null) => (d ? new Date(`${d.slice(0, 10)}T00:00:00`).toLocaleDateString("pt-AO") : "—");
+const today = () => new Date().toISOString().slice(0, 10);
+
+const phaseIcons: Record<ProductionPhase, LucideIcon> = {
   "Preparação": Sprout,
   "Sementeira": Sprout,
   "Crescimento": Sun,
@@ -49,984 +60,941 @@ const phaseColors: Record<ProductionPhase, string> = {
   "Pós-Colheita": "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200",
 };
 
-const getPhaseProgress = (phase: ProductionPhase) => {
-  const idx = phaseOrder.indexOf(phase);
-  return ((idx + 1) / phaseOrder.length) * 100;
+const trackingIcon: Record<TrackingStatus, ReactNode> = {
+  no_prazo: <CheckCircle2 className="h-4 w-4 text-green-600" />,
+  atrasado: <AlertTriangle className="h-4 w-4 text-yellow-600" />,
+  concluido: <CheckCircle2 className="h-4 w-4 text-primary" />,
+  sem_producao: <CircleDashed className="h-4 w-4 text-muted-foreground" />,
 };
 
-const statusIcon = (status: string) => {
-  if (status === "No Prazo") return <CheckCircle2 className="h-4 w-4 text-green-600" />;
-  if (status === "Atrasado") return <AlertTriangle className="h-4 w-4 text-yellow-600" />;
-  return <CheckCircle2 className="h-4 w-4 text-primary" />;
-};
+/** Sem permissão, sessão ou registo: repetir o pedido não muda a resposta. */
+const retryUnlessFinal = (count: number, err: unknown) =>
+  !(err instanceof ApiError && [401, 403, 404].includes(err.status)) && count < 2;
 
-const EscolaDetalhe = () => {
-  const { id } = useParams();
-  const { school, loading, refetch } = useSchoolDetail(id);
+const FieldError = ({ message }: { message?: string }) =>
+  message ? <p className="text-xs text-destructive">{message}</p> : null;
 
-  const [phaseDialogOpen, setPhaseDialogOpen] = useState(false);
-  const [issueDialogOpen, setIssueDialogOpen] = useState(false);
-  const [selectedFarmer, setSelectedFarmer] = useState<FarmerTracking | null>(null);
-  const [savingPhase, setSavingPhase] = useState(false);
-  const [savingIssue, setSavingIssue] = useState(false);
+/* ─────────────────────────── Diálogo: registar fase ─────────────────────────── */
 
-  // Phase update form
-  const [phaseForm, setPhaseForm] = useState({
-    parcel: "" as string,
-    phase: "" as string,
-    date: new Date().toISOString().split("T")[0],
-    observations: "",
-    techNote: "",
-    hasIssue: false,
-    issueType: "",
-    issueDescription: "",
-    issueSeverity: "Baixa",
-  });
+const emptyPhaseForm = () => ({
+  parcelId: "",
+  culture: "",
+  phase: "" as ProductionPhase | "",
+  date: today(),
+  notes: "",
+  techNote: "",
+  hasIssue: false,
+  issueType: "",
+  issueSeverity: "Baixa",
+  issueDescription: "",
+});
 
-  // New parcel form
+function PhaseDialog({ ecaId, farmer, onClose }: { ecaId: string; farmer: EcaFarmer | null; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const [form, setForm] = useState(emptyPhaseForm);
   const [isNewParcel, setIsNewParcel] = useState(false);
-  const [newParcelForm, setNewParcelForm] = useState({
-    area: "",
-    lat: "",
-    lon: "",
-    culture: "",
-  });
+  const [newParcel, setNewParcel] = useState({ area: "", culture: "", lat: "", lon: "" });
+  const [errors, setErrors] = useState<Record<string, string>>({});
 
-  // Issue report form
-  const [issueForm, setIssueForm] = useState({
-    type: "",
-    severity: "Média",
-    description: "",
-    affectedArea: "",
-    actionTaken: "",
-    needsSupport: false,
-  });
-
-  // Search + pagination for farmers list
-  const [farmerSearch, setFarmerSearch] = useState("");
-  const [farmerPage, setFarmerPage] = useState(1);
-  const PAGE_SIZE = 50;
-  const deferredSearch = useDeferredValue(farmerSearch);
-  const isFiltering = deferredSearch !== farmerSearch;
-
-  const filteredFarmers = useMemo(() => {
-    if (!school) return [];
-    const term = deferredSearch.trim().toLowerCase();
-    if (!term) return school.farmers;
-    return school.farmers.filter(
-      (f) => f.name.toLowerCase().includes(term) || f.id.toLowerCase().includes(term)
-    );
-  }, [school, deferredSearch]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredFarmers.length / PAGE_SIZE));
-  const currentPage = Math.min(farmerPage, totalPages);
-  const pagedFarmers = filteredFarmers.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
-
-  // Clamp the stored page if filtering reduced totalPages, preserving the page otherwise.
+  // Ao abrir: próxima fase sugerida e a parcela da produção em curso.
   useEffect(() => {
-    if (farmerPage > totalPages) setFarmerPage(totalPages);
-  }, [totalPages, farmerPage]);
+    if (!farmer) return;
+    const current = farmer.production?.current_phase;
+    const next = current ? PRODUCTION_PHASES[Math.min(PRODUCTION_PHASES.indexOf(current) + 1, PRODUCTION_PHASES.length - 1)] : "Sementeira";
+    setForm({
+      ...emptyPhaseForm(),
+      phase: next,
+      parcelId: farmer.production?.parcel_id ?? (farmer.parcels.length === 1 ? farmer.parcels[0].id : ""),
+    });
+    setIsNewParcel(farmer.parcels.length === 0);
+    setNewParcel({ area: "", culture: "", lat: "", lon: "" });
+    setErrors({});
+  }, [farmer]);
 
-  // Resumo financeiro da ECA — hook tem de ser chamado antes do early return
-  const financial = useFinancialSummary({
-    province: school?.province,
-    school: school?.name,
-    enabled: !!school?.name,
+  const parcel = farmer?.parcels.find((p) => p.id === form.parcelId);
+  // Escolher a cultura só faz sentido quando a parcela tem várias e não há produção nela.
+  const needsCulture = !isNewParcel && parcel && parcel.cultures.length > 1 && farmer?.production?.parcel_id !== parcel.id;
+
+  const mutation = useMutation({
+    mutationFn: (input: EcaPhaseInput) => ecasApi.recordPhase(ecaId, farmer!.id, input),
+    onSuccess: () => {
+      toast({ title: "Fase registada", description: `${farmer?.full_name}: ${form.phase}.` });
+      queryClient.invalidateQueries({ queryKey: [...ECAS_KEY, "detail", ecaId] });
+      onClose();
+    },
+    onError: (err) => {
+      setErrors(getFieldErrors(err));
+      toast({ title: "Não foi possível registar a fase", description: getErrorMessage(err), variant: "destructive" });
+    },
   });
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <Loader2 className="h-6 w-6 animate-spin text-primary" />
-      </div>
-    );
-  }
+  const submit = () => {
+    const local: Record<string, string> = {};
+    if (!form.phase) local.phase = "Escolha a fase.";
+    if (!form.notes.trim()) local.notes = "Descreva as observações do campo.";
+    if (isNewParcel && !newParcel.area) local["new_parcel.area"] = "Indique a área da nova parcela.";
+    if (isNewParcel && !newParcel.culture) local["new_parcel.cultures"] = "Escolha a cultura da nova parcela.";
+    if (!isNewParcel && !form.parcelId && !farmer?.production) local.parcel_id = "Selecione a parcela ou registe uma nova.";
+    if (form.hasIssue && !form.issueType) local.issue_type = "Escolha o tipo de problema.";
+    if (form.hasIssue && !form.issueDescription.trim()) local.issue_description = "Descreva o problema.";
+    setErrors(local);
+    if (Object.keys(local).length) return;
 
-  if (!school) {
-    return (
-      <div className="space-y-6">
-        <Link to="/escolas">
-          <Button variant="ghost" className="gap-2"><ArrowLeft className="h-4 w-4" />Voltar</Button>
-        </Link>
-        <p className="text-muted-foreground">Escola não encontrada.</p>
-      </div>
-    );
-  }
-
-  const phaseStats = phaseOrder.map((phase) => ({
-    phase,
-    count: school.farmers.filter((f) => f.currentPhase === phase).length,
-  }));
-
-  const atrasados = school.farmers.filter((f) => f.status === "Atrasado").length;
-  const concluidos = school.farmers.filter((f) => f.status === "Concluído").length;
-  const noPrazo = school.farmers.filter((f) => f.status === "No Prazo").length;
-
-  const openPhaseDialog = (farmer: FarmerTracking) => {
-    setSelectedFarmer(farmer);
-    const nextPhaseIdx = phaseOrder.indexOf(farmer.currentPhase) + 1;
-    const nextPhase = nextPhaseIdx < phaseOrder.length ? phaseOrder[nextPhaseIdx] : farmer.currentPhase;
-    setPhaseForm({
-      parcel: farmer.parcels.length === 1 ? farmer.parcels[0].label : "",
-      phase: nextPhase,
-      date: new Date().toISOString().split("T")[0],
-      observations: "",
-      techNote: "",
-      hasIssue: false,
-      issueType: "",
-      issueDescription: "",
-      issueSeverity: "Baixa",
+    const toNumber = (v: string) => (v.trim() === "" ? undefined : Number(v.replace(",", ".")));
+    mutation.mutate({
+      ...(isNewParcel
+        ? {
+            new_parcel: {
+              area: toNumber(newParcel.area)!,
+              cultures: [newParcel.culture],
+              lat: toNumber(newParcel.lat),
+              lon: toNumber(newParcel.lon),
+            },
+          }
+        : form.parcelId ? { parcel_id: form.parcelId } : {}),
+      culture: needsCulture && form.culture ? form.culture : undefined,
+      phase: form.phase as ProductionPhase,
+      phase_date: form.date,
+      notes: form.notes.trim(),
+      tech_note: form.techNote.trim() || undefined,
+      ...(form.hasIssue
+        ? { issue_type: form.issueType, issue_severity: form.issueSeverity, issue_description: form.issueDescription.trim() }
+        : {}),
     });
-    setIsNewParcel(false);
-    setNewParcelForm({ area: "", lat: "", lon: "", culture: "" });
-    setPhaseDialogOpen(true);
   };
 
-  const openIssueDialog = (farmer: FarmerTracking) => {
-    setSelectedFarmer(farmer);
-    setIssueForm({
-      type: "",
-      severity: "Média",
-      description: "",
-      affectedArea: "",
-      actionTaken: "",
-      needsSupport: false,
-    });
-    setIssueDialogOpen(true);
-  };
-
-  const submitPhaseUpdate = async () => {
-    if (!selectedFarmer || !phaseForm.phase || !phaseForm.observations) {
-      toast({ title: "Campos obrigatórios", description: "Preencha a fase, data e observações.", variant: "destructive" });
-      return;
-    }
-
-    let parcelCode = phaseForm.parcel;
-    let parcelCulture = "";
-    let parcelArea = "";
-
-    setSavingPhase(true);
-    try {
-      if (isNewParcel) {
-        if (!newParcelForm.area || !newParcelForm.lat || !newParcelForm.lon || !newParcelForm.culture) {
-          toast({ title: "Campos obrigatórios", description: "Preencha todos os campos da nova parcela (dimensão, coordenadas e cultura).", variant: "destructive" });
-          setSavingPhase(false);
-          return;
-        }
-        const countRes = await api.get<{ meta: { total: number } }>("/farmer-parcel", { farmer_code: selectedFarmer.id, per_page: 1 });
-        parcelCode = `${selectedFarmer.id}-P${(countRes.meta.total || 0) + 1}`;
-        await api.post("/farmer-parcel", {
-          farmer_code: selectedFarmer.id,
-          parcel_code: parcelCode,
-          culture: newParcelForm.culture,
-          cultures: [newParcelForm.culture],
-          area: newParcelForm.area,
-          lat: newParcelForm.lat,
-          lon: newParcelForm.lon,
-          status: "Pendente",
-        });
-        parcelCulture = newParcelForm.culture;
-        parcelArea = newParcelForm.area;
-      } else {
-        if (!phaseForm.parcel) {
-          toast({ title: "Campos obrigatórios", description: "Seleccione uma parcela.", variant: "destructive" });
-          setSavingPhase(false);
-          return;
-        }
-        const selectedParcel = selectedFarmer.parcels.find(p => p.label === phaseForm.parcel);
-        parcelCulture = selectedParcel?.culture || "";
-        parcelArea = selectedParcel?.area || "";
-      }
-
-      // Localiza a produção já existente para esta parcela, ou cria uma nova.
-      const existing = await api.get<{ data: any[] }>("/farmer-production", {
-        farmer_code: selectedFarmer.id,
-        parcel_code: parcelCode,
-        per_page: 1,
-      });
-      let productionId: string = existing.data?.[0]?.id;
-
-      if (productionId) {
-        await api.patch(`/farmer-production/${productionId}`, { current_phase: phaseForm.phase });
-      } else {
-        const countRes = await api.get<{ meta: { total: number } }>("/farmer-production", { farmer_code: selectedFarmer.id, per_page: 1 });
-        const productionCode = `${selectedFarmer.id}-PR${(countRes.meta.total || 0) + 1}`;
-        const created = await api.post<{ data: { id: string } }>("/farmer-production", {
-          farmer_code: selectedFarmer.id,
-          production_code: productionCode,
-          parcel_code: parcelCode,
-          culture: parcelCulture || "Não especificada",
-          area: parcelArea || null,
-          planted_date: phaseForm.date,
-          current_phase: phaseForm.phase,
-          status: "Semeada",
-        });
-        productionId = created.data.id;
-      }
-
-      await api.post("/farmer-production-phas", {
-        production_id: productionId,
-        phase: phaseForm.phase,
-        phase_date: phaseForm.date,
-        notes: phaseForm.hasIssue
-          ? `PROBLEMA: ${phaseForm.issueType} | Severidade: ${phaseForm.issueSeverity} | ${phaseForm.issueDescription}`
-          : phaseForm.observations,
-        tech_note: phaseForm.techNote || null,
-      });
-
-      setPhaseDialogOpen(false);
-      toast({
-        title: isNewParcel ? "Parcela criada e fase registada" : "Fase actualizada",
-        description: `${selectedFarmer.name} — ${parcelCode} — ${phaseForm.phase} registada com sucesso.`,
-      });
-      await refetch();
-    } catch (err) {
-      toast({ title: "Erro ao registar fase", description: getErrorMessage(err), variant: "destructive" });
-    } finally {
-      setSavingPhase(false);
-    }
-  };
-
-  const submitIssueReport = async () => {
-    if (!selectedFarmer || !issueForm.type || !issueForm.description) {
-      toast({ title: "Campos obrigatórios", description: "Preencha o tipo de problema e descrição.", variant: "destructive" });
-      return;
-    }
-
-    setSavingIssue(true);
-    try {
-      const existing = await api.get<{ data: any[] }>("/farmer-production", { farmer_code: selectedFarmer.id, per_page: 1 });
-      let productionId: string = existing.data?.[0]?.id;
-
-      if (!productionId) {
-        const countRes = await api.get<{ meta: { total: number } }>("/farmer-production", { farmer_code: selectedFarmer.id, per_page: 1 });
-        const productionCode = `${selectedFarmer.id}-PR${(countRes.meta.total || 0) + 1}`;
-        const created = await api.post<{ data: { id: string } }>("/farmer-production", {
-          farmer_code: selectedFarmer.id,
-          production_code: productionCode,
-          culture: selectedFarmer.culture !== "—" ? selectedFarmer.culture : "Não especificada",
-          current_phase: selectedFarmer.currentPhase,
-          status: "Semeada",
-          planted_date: new Date().toISOString().slice(0, 10),
-        });
-        productionId = created.data.id;
-      }
-
-      await api.post("/farmer-production-phas", {
-        production_id: productionId,
-        phase: selectedFarmer.currentPhase,
-        phase_date: new Date().toISOString().split("T")[0],
-        notes: `PROBLEMA: ${issueForm.type} | Severidade: ${issueForm.severity} | ${issueForm.description}`,
-        tech_note: issueForm.actionTaken || null,
-      });
-
-      setIssueDialogOpen(false);
-      toast({
-        title: "Problema reportado",
-        description: `Problema reportado para ${selectedFarmer.name} — ${issueForm.type}`,
-        variant: "destructive",
-      });
-      await refetch();
-    } catch (err) {
-      toast({ title: "Erro ao reportar problema", description: getErrorMessage(err), variant: "destructive" });
-    } finally {
-      setSavingIssue(false);
-    }
-  };
+  const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
 
   return (
-    <div className="space-y-6">
-      {/* Breadcrumbs */}
-      <Breadcrumb>
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to="/escolas">Escolas de Campo</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbLink asChild>
-              <Link to={`/escolas/provincia/${school.provinceSlug}`}>{school.province}</Link>
-            </BreadcrumbLink>
-          </BreadcrumbItem>
-          <BreadcrumbSeparator />
-          <BreadcrumbItem>
-            <BreadcrumbPage>{school.name}</BreadcrumbPage>
-          </BreadcrumbItem>
-        </BreadcrumbList>
-      </Breadcrumb>
-
-      {/* Header */}
-      <div className="flex items-center gap-4">
-        <Link to={`/escolas/provincia/${school.provinceSlug}`}>
-          <Button variant="ghost" size="icon" aria-label={`Voltar para ${school.province}`}>
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-        </Link>
-        <div className="flex-1">
-          <div className="flex items-center gap-3">
-            <h1 className="page-title">{school.name}</h1>
-            <Badge variant={school.status === "Ativa" ? "default" : "secondary"}>{school.status}</Badge>
-          </div>
-          <div className="flex items-center gap-4 text-sm text-muted-foreground mt-1">
-            <span className="flex items-center gap-1"><MapPin className="h-3.5 w-3.5" />{school.village}, {school.municipality}, {school.province}</span>
-            <span className="flex items-center gap-1"><User className="h-3.5 w-3.5" />Técnico: {school.technician}</span>
-          </div>
-        </div>
-        <Link to={`/escolas/${school.id}/ficha`}>
-          <Button variant="outline" className="gap-2"><Printer className="h-4 w-4" />Ficha da Escola</Button>
-        </Link>
-      </div>
-
-      {/* Summary Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Agricultores</p><p className="text-2xl font-bold">{school.totalFarmers}</p></CardContent></Card>
-        <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Área Total</p><p className="text-2xl font-bold">{school.totalArea}</p></CardContent></Card>
-        <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Ciclos Activos</p><p className="text-2xl font-bold">{school.activeCycles}</p></CardContent></Card>
-        <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Visitas do Mês</p><p className="text-2xl font-bold">{school.visits.filter((v) => v.date.startsWith(new Date().toISOString().slice(0, 7))).length}</p></CardContent></Card>
-      </div>
-
-      {/* Resumo Financeiro da ECA */}
-      <FinancialSummaryCards
-        title={`Resumo Financeiro — ${school.name}`}
-        data={financial.data}
-        loading={financial.isLoading}
-        error={financial.error as Error | null}
-      />
-
-      {/* Phase Overview */}
-      <Card>
-        <CardHeader className="pb-3"><CardTitle className="text-base">Distribuição por Fase de Produção</CardTitle></CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            {phaseStats.map(({ phase, count }) => {
-              const Icon = phaseIcons[phase];
-              return (
-                <div key={phase} className={`rounded-lg p-3 text-center ${phaseColors[phase]}`}>
-                  <Icon className="h-5 w-5 mx-auto mb-1" />
-                  <p className="text-xs font-medium">{phase}</p>
-                  <p className="text-xl font-bold">{count}</p>
-                </div>
-              );
-            })}
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Tabs */}
-      <Tabs defaultValue="acompanhamento">
-        <TabsList>
-          <TabsTrigger value="acompanhamento">Acompanhamento</TabsTrigger>
-          <TabsTrigger value="registos">Registos do Técnico ({school.technicianLogs.length})</TabsTrigger>
-          <TabsTrigger value="visitas">Visitas</TabsTrigger>
-          <TabsTrigger value="resumo">Resumo</TabsTrigger>
-        </TabsList>
-
-        {/* Acompanhamento Tab */}
-        <TabsContent value="acompanhamento" className="space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex items-center gap-3 text-sm flex-wrap">
-              <Badge variant="outline" className="gap-1"><CheckCircle2 className="h-3 w-3 text-green-600" />{noPrazo} No Prazo</Badge>
-              <Badge variant="outline" className="gap-1"><AlertTriangle className="h-3 w-3 text-yellow-600" />{atrasados} Atrasados</Badge>
-              <Badge variant="outline" className="gap-1"><CheckCircle2 className="h-3 w-3 text-primary" />{concluidos} Concluídos</Badge>
-            </div>
-            <div className="relative w-full md:w-72">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Pesquisar por nome ou código..."
-                value={farmerSearch}
-                onChange={(e) => setFarmerSearch(e.target.value)}
-                className="pl-9 h-9"
-              />
-            </div>
-          </div>
-
-          {isFiltering ? (
-            <div className="rounded-md border p-4 space-y-2">
-              {Array.from({ length: 8 }).map((_, i) => (
-                <Skeleton key={i} className="h-10 w-full" />
-              ))}
-            </div>
-          ) : filteredFarmers.length === 0 ? (
-            <Card className="p-12 text-center">
-              <Users className="h-10 w-10 text-muted-foreground mx-auto mb-3" />
-              <p className="font-medium">
-                {school.farmers.length === 0
-                  ? "Esta escola ainda não tem agricultores associados"
-                  : "Nenhum agricultor encontrado"}
-              </p>
-              <p className="text-sm text-muted-foreground mt-1">
-                {school.farmers.length === 0
-                  ? "Os agricultores aparecem aqui quando registados com esta escola no perfil."
-                  : "Tente ajustar a pesquisa."}
-              </p>
-            </Card>
-          ) : (
-            <>
-              <div className="rounded-md border overflow-x-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Produtor</TableHead>
-                      <TableHead>Cultura</TableHead>
-                      <TableHead>Área</TableHead>
-                      <TableHead>Fase Actual</TableHead>
-                      <TableHead>Progresso</TableHead>
-                      <TableHead>Estado</TableHead>
-                      <TableHead>Visitas</TableHead>
-                      <TableHead>Observações</TableHead>
-                      <TableHead className="text-center">Acções</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {pagedFarmers.map((farmer, i) => (
-                      <motion.tr key={farmer.id} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: Math.min(i * 0.02, 0.2) }} className="border-b transition-colors hover:bg-muted/50">
-                        <TableCell>
-                          <Link to={`/agricultores/${farmer.id}`} className="font-medium text-primary hover:underline">{farmer.name}</Link>
-                          <div className="text-xs text-muted-foreground">{farmer.id}</div>
-                        </TableCell>
-                        <TableCell>{farmer.culture}</TableCell>
-                        <TableCell>{farmer.area}</TableCell>
-                        <TableCell>
-                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${phaseColors[farmer.currentPhase]}`}>{farmer.currentPhase}</span>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-2 min-w-[120px]">
-                            <Progress value={getPhaseProgress(farmer.currentPhase)} className="h-2" />
-                            <span className="text-xs text-muted-foreground">{Math.round(getPhaseProgress(farmer.currentPhase))}%</span>
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-1">{statusIcon(farmer.status)}<span className="text-xs">{farmer.status}</span></div>
-                        </TableCell>
-                        <TableCell className="text-center">{farmer.visits}</TableCell>
-                        <TableCell className="text-xs text-muted-foreground max-w-[180px] truncate">{farmer.notes}</TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-1 justify-center">
-                            <Button size="sm" variant="outline" className="h-8 gap-1 text-xs" onClick={() => openPhaseDialog(farmer)}>
-                              <ClipboardEdit className="h-3.5 w-3.5" />
-                              Fase
-                            </Button>
-                            <Button size="sm" variant="outline" className="h-8 gap-1 text-xs border-destructive/40 text-destructive hover:bg-destructive/10" onClick={() => openIssueDialog(farmer)}>
-                              <AlertCircle className="h-3.5 w-3.5" />
-                              Problema
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </motion.tr>
-                    ))}
-                  </TableBody>
-                </Table>
+    <Dialog open={!!farmer} onOpenChange={(open) => !open && !mutation.isPending && onClose()}>
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <ClipboardEdit className="h-5 w-5 text-primary" />
+            Registar fase de produção
+          </DialogTitle>
+          <DialogDescription>O registo fica no histórico do agricultor e nos registos do técnico.</DialogDescription>
+        </DialogHeader>
+        {farmer && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-3 p-3 rounded-lg bg-muted/50">
+              <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center">
+                <User className="h-5 w-5 text-primary" />
               </div>
+              <div>
+                <p className="font-semibold text-sm">{farmer.full_name}</p>
+                <p className="text-xs text-muted-foreground">
+                  {farmer.production
+                    ? `${farmer.production.culture} • Fase atual: ${farmer.production.current_phase}`
+                    : "Sem produção registada: este registo inicia o acompanhamento."}
+                </p>
+              </div>
+            </div>
 
-              {totalPages > 1 && (
-                <div className="flex items-center justify-between text-sm">
-                  <p className="text-muted-foreground">
-                    A mostrar {(currentPage - 1) * PAGE_SIZE + 1}–{Math.min(currentPage * PAGE_SIZE, filteredFarmers.length)} de {filteredFarmers.length}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>Parcela {farmer.production ? "" : "*"}</Label>
+                {farmer.parcels.length > 0 && (
+                  <Button type="button" variant="ghost" size="sm" className="h-7 text-xs gap-1" onClick={() => setIsNewParcel((v) => !v)}>
+                    {isNewParcel ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+                    {isNewParcel ? "Usar parcela existente" : "Nova parcela"}
+                  </Button>
+                )}
+              </div>
+              {!isNewParcel ? (
+                <>
+                  <Select value={form.parcelId} onValueChange={(v) => set({ parcelId: v, culture: "" })}>
+                    <SelectTrigger><SelectValue placeholder="Selecionar parcela" /></SelectTrigger>
+                    <SelectContent>
+                      {farmer.parcels.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.code} — {fmtHa(p.area)} ({p.cultures.join(", ")})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {parcel && (
+                    <p className="flex items-center gap-2 text-xs text-muted-foreground bg-muted/50 rounded p-2">
+                      <MapPin className="h-3.5 w-3.5 text-primary shrink-0" />
+                      {parcel.code} • {fmtHa(parcel.area)} • {parcel.cultures.join(", ")}
+                      {parcel.lat !== null && parcel.lon !== null ? ` • GPS: ${parcel.lat}, ${parcel.lon}` : " • Sem GPS"}
+                    </p>
+                  )}
+                  <FieldError message={errors.parcel_id} />
+                </>
+              ) : (
+                <div className="space-y-3 p-3 rounded-lg border border-primary/20 bg-primary/5">
+                  <p className="flex items-center gap-2 text-sm font-medium text-primary">
+                    <Plus className="h-4 w-4" />
+                    Nova parcela — P{farmer.parcels.length + 1}
                   </p>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setFarmerPage((p) => Math.max(1, p - 1))}
-                      disabled={currentPage === 1}
-                    >
-                      <ChevronLeft className="h-4 w-4" /> Anterior
-                    </Button>
-                    <span className="text-xs text-muted-foreground">Pág. {currentPage} de {totalPages}</span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setFarmerPage((p) => Math.min(totalPages, p + 1))}
-                      disabled={currentPage === totalPages}
-                    >
-                      Seguinte <ChevronRight className="h-4 w-4" />
-                    </Button>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Área (ha) *</Label>
+                      <Input inputMode="decimal" placeholder="Ex.: 1.5" value={newParcel.area} onChange={(e) => setNewParcel((f) => ({ ...f, area: e.target.value }))} className="h-9" />
+                      <FieldError message={errors["new_parcel.area"]} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">Cultura *</Label>
+                      <Select value={newParcel.culture} onValueChange={(v) => setNewParcel((f) => ({ ...f, culture: v }))}>
+                        <SelectTrigger className="h-9"><SelectValue placeholder="Escolher" /></SelectTrigger>
+                        <SelectContent>
+                          {PARCEL_CULTURES.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                      <FieldError message={errors["new_parcel.cultures"] ?? errors["new_parcel.cultures.0"]} />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Latitude (GPS)</Label>
+                      <Input inputMode="decimal" placeholder="Ex.: -12.5678" value={newParcel.lat} onChange={(e) => setNewParcel((f) => ({ ...f, lat: e.target.value }))} className="h-9" />
+                      <FieldError message={errors["new_parcel.lat"]} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">Longitude (GPS)</Label>
+                      <Input inputMode="decimal" placeholder="Ex.: 14.2345" value={newParcel.lon} onChange={(e) => setNewParcel((f) => ({ ...f, lon: e.target.value }))} className="h-9" />
+                      <FieldError message={errors["new_parcel.lon"]} />
+                    </div>
                   </div>
                 </div>
               )}
-            </>
-          )}
-        </TabsContent>
-
-        {/* Registos do Técnico Tab */}
-        <TabsContent value="registos" className="space-y-4">
-          {school.technicianLogs.length === 0 ? (
-            <Card className="p-12 text-center">
-              <FileText className="h-10 w-10 text-muted-foreground mx-auto mb-3" />
-              <p className="font-medium">Nenhum registo do técnico</p>
-              <p className="text-sm text-muted-foreground mt-1">Use os botões "Fase" ou "Problema" na tab Acompanhamento para registar informações.</p>
-            </Card>
-          ) : (
-            <div className="space-y-3">
-              {school.technicianLogs.map((log, i) => (
-                <motion.div key={i} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.05 }}>
-                  <Card className={`p-4 ${log.hasIssue ? "border-destructive/30" : ""}`}>
-                    <div className="flex items-start gap-3">
-                      <div className={`h-9 w-9 rounded-full flex items-center justify-center flex-shrink-0 ${log.hasIssue ? "bg-destructive/10" : phaseColors[log.phase]}`}>
-                        {log.hasIssue ? <AlertCircle className="h-4 w-4 text-destructive" /> : (() => { const Icon = phaseIcons[log.phase]; return <Icon className="h-4 w-4" />; })()}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-sm">{log.farmerName}</span>
-                          {log.hasIssue ? (
-                            <Badge variant="destructive" className="text-xs">{log.issueType}</Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-xs">{log.phase}</Badge>
-                          )}
-                          {log.hasIssue && log.issueSeverity && (
-                            <Badge variant={log.issueSeverity === "Alta" || log.issueSeverity === "Crítica" ? "destructive" : "secondary"} className="text-xs">
-                              {log.issueSeverity}
-                            </Badge>
-                          )}
-                          <span className="text-xs text-muted-foreground">{log.date}</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1"><MapPin className="h-3 w-3" />Parcela: {log.parcel}</p>
-                        <p className="text-sm text-muted-foreground mt-1">{log.hasIssue ? log.issueDescription : log.observations}</p>
-                        {log.techNote && (
-                          <p className="text-xs mt-1 flex items-center gap-1"><FileText className="h-3 w-3 text-primary" /><span className="text-primary font-medium">Nota:</span> {log.techNote}</p>
-                        )}
-                      </div>
-                    </div>
-                  </Card>
-                </motion.div>
-              ))}
             </div>
-          )}
-        </TabsContent>
 
-        {/* Visitas Tab */}
-        <TabsContent value="visitas" className="space-y-4">
-          <div className="rounded-md border overflow-x-auto">
+            {needsCulture && parcel && (
+              <div className="space-y-2">
+                <Label>Cultura a acompanhar</Label>
+                <Select value={form.culture} onValueChange={(v) => set({ culture: v })}>
+                  <SelectTrigger><SelectValue placeholder={`Por omissão: ${parcel.cultures[0]}`} /></SelectTrigger>
+                  <SelectContent>
+                    {parcel.cultures.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <FieldError message={errors.culture} />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label>Fase *</Label>
+                <Select value={form.phase} onValueChange={(v) => set({ phase: v as ProductionPhase })}>
+                  <SelectTrigger><SelectValue placeholder="Selecionar fase" /></SelectTrigger>
+                  <SelectContent>
+                    {PRODUCTION_PHASES.map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <FieldError message={errors.phase} />
+              </div>
+              <div className="space-y-2">
+                <Label>Data *</Label>
+                <Input type="date" max={today()} value={form.date} onChange={(e) => set({ date: e.target.value })} />
+                <FieldError message={errors.phase_date} />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Observações do campo *</Label>
+              <Textarea placeholder="Estado da cultura, condições do terreno…" value={form.notes} onChange={(e) => set({ notes: e.target.value })} rows={3} />
+              <FieldError message={errors.notes} />
+            </div>
+
+            <div className="space-y-2">
+              <Label>Nota técnica / recomendação</Label>
+              <Textarea placeholder="Recomendações para o produtor…" value={form.techNote} onChange={(e) => set({ techNote: e.target.value })} rows={2} />
+              <FieldError message={errors.tech_note} />
+            </div>
+
+            <div className="flex items-center space-x-2 p-3 rounded-lg border border-border">
+              <Checkbox id="hasIssue" checked={form.hasIssue} onCheckedChange={(checked) => set({ hasIssue: checked === true })} />
+              <Label htmlFor="hasIssue" className="text-sm cursor-pointer flex items-center gap-1.5">
+                <AlertTriangle className="h-4 w-4 text-destructive" />
+                Reportar problema nesta fase
+              </Label>
+            </div>
+
+            {form.hasIssue && (
+              <div className="space-y-3 p-3 rounded-lg border border-destructive/20 bg-destructive/5">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label className="text-xs">Tipo de problema *</Label>
+                    <Select value={form.issueType} onValueChange={(v) => set({ issueType: v })}>
+                      <SelectTrigger className="h-9"><SelectValue placeholder="Selecionar" /></SelectTrigger>
+                      <SelectContent>
+                        {ISSUE_TYPES.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                    <FieldError message={errors.issue_type} />
+                  </div>
+                  <div className="space-y-2">
+                    <Label className="text-xs">Gravidade</Label>
+                    <Select value={form.issueSeverity} onValueChange={(v) => set({ issueSeverity: v })}>
+                      <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {ISSUE_SEVERITIES.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                    <FieldError message={errors.issue_severity} />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <Label className="text-xs">Descrição do problema *</Label>
+                  <Textarea placeholder="O que foi observado…" value={form.issueDescription} onChange={(e) => set({ issueDescription: e.target.value })} rows={2} className="text-sm" />
+                  <FieldError message={errors.issue_description} />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={mutation.isPending}>Cancelar</Button>
+          <Button onClick={submit} disabled={mutation.isPending} className="gap-2">
+            {mutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            Registar fase
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/* ─────────────────────────── Diálogo: reportar problema ─────────────────────────── */
+
+const emptyIssueForm = () => ({ type: "", severity: "Média", description: "", affectedArea: "", actionTaken: "", needsSupport: false });
+
+function IssueDialog({ ecaId, farmer, onClose }: { ecaId: string; farmer: EcaFarmer | null; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const [form, setForm] = useState(emptyIssueForm);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (farmer) {
+      setForm(emptyIssueForm());
+      setErrors({});
+    }
+  }, [farmer]);
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      ecasApi.reportIssue(ecaId, farmer!.id, {
+        issue_type: form.type,
+        issue_severity: form.severity,
+        description: form.description.trim(),
+        affected_area: form.affectedArea.trim() || undefined,
+        action_taken: form.actionTaken.trim() || undefined,
+        needs_support: form.needsSupport,
+      }),
+    onSuccess: () => {
+      toast({ title: "Problema reportado", description: `${farmer?.full_name}: ${form.type} (${form.severity}).` });
+      queryClient.invalidateQueries({ queryKey: [...ECAS_KEY, "detail", ecaId] });
+      onClose();
+    },
+    onError: (err) => {
+      setErrors(getFieldErrors(err));
+      toast({ title: "Não foi possível reportar o problema", description: getErrorMessage(err), variant: "destructive" });
+    },
+  });
+
+  const submit = () => {
+    const local: Record<string, string> = {};
+    if (!form.type) local.issue_type = "Escolha o tipo de problema.";
+    if (!form.description.trim()) local.description = "Descreva o problema.";
+    setErrors(local);
+    if (!Object.keys(local).length) mutation.mutate();
+  };
+
+  const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+
+  return (
+    <Dialog open={!!farmer} onOpenChange={(open) => !open && !mutation.isPending && onClose()}>
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <AlertCircle className="h-5 w-5 text-destructive" />
+            Reportar problema na produção
+          </DialogTitle>
+          <DialogDescription>Fica registado na fase atual, sem a alterar.</DialogDescription>
+        </DialogHeader>
+        {farmer && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-3 p-3 rounded-lg bg-destructive/5 border border-destructive/20">
+              <div className="h-10 w-10 rounded-full bg-destructive/10 flex items-center justify-center">
+                <User className="h-5 w-5 text-destructive" />
+              </div>
+              <div>
+                <p className="font-semibold text-sm">{farmer.full_name}</p>
+                <p className="text-xs text-muted-foreground">
+                  {farmer.production ? `${farmer.production.culture} • Fase: ${farmer.production.current_phase}` : "Sem produção registada"}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label>Tipo de problema *</Label>
+                <Select value={form.type} onValueChange={(v) => set({ type: v })}>
+                  <SelectTrigger><SelectValue placeholder="Selecionar" /></SelectTrigger>
+                  <SelectContent>
+                    {ISSUE_TYPES.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <FieldError message={errors.issue_type} />
+              </div>
+              <div className="space-y-2">
+                <Label>Gravidade *</Label>
+                <Select value={form.severity} onValueChange={(v) => set({ severity: v })}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="Baixa">Baixa — impacto mínimo</SelectItem>
+                    <SelectItem value="Média">Média — redução parcial</SelectItem>
+                    <SelectItem value="Alta">Alta — risco de perda significativa</SelectItem>
+                    <SelectItem value="Crítica">Crítica — perda total iminente</SelectItem>
+                  </SelectContent>
+                </Select>
+                <FieldError message={errors.issue_severity} />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label>Descrição do problema *</Label>
+              <Textarea placeholder="Sintomas, extensão do dano, partes da parcela afetadas…" value={form.description} onChange={(e) => set({ description: e.target.value })} rows={3} />
+              <FieldError message={errors.description} />
+            </div>
+            <div className="space-y-2">
+              <Label>Área afetada (estimativa)</Label>
+              <Input placeholder="Ex.: 30% da parcela, 0.5 ha…" value={form.affectedArea} onChange={(e) => set({ affectedArea: e.target.value })} />
+              <FieldError message={errors.affected_area} />
+            </div>
+            <div className="space-y-2">
+              <Label>Ações já tomadas</Label>
+              <Textarea placeholder="Medidas tomadas pelo produtor ou pelo técnico…" value={form.actionTaken} onChange={(e) => set({ actionTaken: e.target.value })} rows={2} />
+              <FieldError message={errors.action_taken} />
+            </div>
+            <div className="flex items-center space-x-2">
+              <Checkbox id="needsSupport" checked={form.needsSupport} onCheckedChange={(c) => set({ needsSupport: c === true })} />
+              <Label htmlFor="needsSupport" className="text-sm cursor-pointer">Precisa de apoio técnico</Label>
+            </div>
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={mutation.isPending}>Cancelar</Button>
+          <Button variant="destructive" onClick={submit} disabled={mutation.isPending} className="gap-2">
+            {mutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <AlertCircle className="h-4 w-4" />}
+            Reportar problema
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/* ─────────────────────────── Separadores ─────────────────────────── */
+
+function Pagination({ page, lastPage, from, to, total, onPage }: {
+  page: number; lastPage: number; from?: number | null; to?: number | null; total: number; onPage: (p: number) => void;
+}) {
+  if (lastPage <= 1) return null;
+  return (
+    <div className="flex items-center justify-between text-sm">
+      <p className="text-muted-foreground">A mostrar {fmt(from ?? 0)}–{fmt(to ?? 0)} de {fmt(total)}</p>
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="outline" onClick={() => onPage(page - 1)} disabled={page <= 1}>
+          <ChevronLeft className="h-4 w-4" /> Anterior
+        </Button>
+        <span className="text-xs text-muted-foreground">Pág. {page} de {lastPage}</span>
+        <Button size="sm" variant="outline" onClick={() => onPage(page + 1)} disabled={page >= lastPage}>
+          Seguinte <ChevronRight className="h-4 w-4" />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function FarmersTab({ ecaId, tracking, canTrack, onPhase, onIssue }: {
+  ecaId: string;
+  tracking: Record<TrackingStatus, number>;
+  canTrack: boolean;
+  onPhase: (f: EcaFarmer) => void;
+  onIssue: (f: EcaFarmer) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState<"all" | TrackingStatus>("all");
+  const [page, setPage] = useState(1);
+  const term = useDebouncedValue(search.trim(), 350);
+
+  useEffect(() => setPage(1), [term, status]);
+
+  const { data, isLoading, isFetching, error, refetch } = useQuery({
+    queryKey: [...ECAS_KEY, "detail", ecaId, "farmers", { term, status, page }],
+    queryFn: () => ecasApi.farmers(ecaId, { search: term || undefined, tracking: status === "all" ? undefined : status, page, per_page: PAGE_SIZE }),
+    placeholderData: keepPreviousData,
+    retry: retryUnlessFinal,
+  });
+
+  const farmers = data?.data ?? [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-sm flex-wrap">
+          {TRACKING_STATUSES.map((s) => (
+            <button key={s} type="button" onClick={() => setStatus(status === s ? "all" : s)} aria-pressed={status === s}>
+              <Badge variant={status === s ? "default" : "outline"} className="gap-1 cursor-pointer">
+                {trackingIcon[s]}
+                {fmt(tracking[s])} {TRACKING_LABELS[s]}
+              </Badge>
+            </button>
+          ))}
+        </div>
+        <div className="relative w-full lg:w-72">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+          <Input placeholder="Pesquisar por nome, código ou telefone…" value={search} onChange={(e) => setSearch(e.target.value)} className="pl-9 h-9" />
+        </div>
+      </div>
+
+      {isLoading ? (
+        <div className="rounded-md border p-4 space-y-2">
+          {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-10 w-full" />)}
+        </div>
+      ) : error ? (
+        <ErrorState
+          title={error instanceof ApiError && error.status === 403 ? "Sem acesso aos agricultores" : "Não foi possível carregar os agricultores"}
+          description={getErrorMessage(error)}
+          error={error instanceof Error ? error : null}
+          onRetry={error instanceof ApiError && error.status === 403 ? undefined : () => refetch()}
+        />
+      ) : farmers.length === 0 ? (
+        <Card className="p-12 text-center">
+          <Users className="h-10 w-10 text-muted-foreground mx-auto mb-3" />
+          <p className="font-medium">{term || status !== "all" ? "Nenhum agricultor encontrado" : "Esta escola ainda não tem agricultores inscritos"}</p>
+          <p className="text-sm text-muted-foreground mt-1">
+            {term || status !== "all"
+              ? "Ajuste a pesquisa ou o filtro de estado."
+              : "Os agricultores aparecem aqui quando são registados com esta escola de campo."}
+          </p>
+        </Card>
+      ) : (
+        <>
+          <div className={`rounded-md border overflow-x-auto transition-opacity ${isFetching ? "opacity-60" : ""}`}>
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Data</TableHead>
-                  <TableHead>Tipo</TableHead>
-                  <TableHead>Agricultores Presentes</TableHead>
-                  <TableHead>Observações</TableHead>
+                  <TableHead>Produtor</TableHead>
+                  <TableHead>Cultura</TableHead>
+                  <TableHead>Área</TableHead>
+                  <TableHead>Fase atual</TableHead>
+                  <TableHead>Progresso</TableHead>
+                  <TableHead>Estado</TableHead>
+                  <TableHead className="text-center">Visitas</TableHead>
+                  <TableHead>Última observação</TableHead>
+                  {canTrack && <TableHead className="text-center">Ações</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {school.visits.map((visit, i) => (
-                  <motion.tr key={i} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.05 }} className="border-b transition-colors hover:bg-muted/50">
-                    <TableCell className="font-medium">{visit.date}</TableCell>
+                {farmers.map((farmer) => (
+                  <TableRow key={farmer.id}>
                     <TableCell>
-                      <Badge variant={visit.type === "Formação" ? "default" : visit.type === "Distribuição" ? "secondary" : "outline"}>{visit.type}</Badge>
+                      <Link to={`/agricultores/${farmer.id}`} className="font-medium text-primary hover:underline">{farmer.full_name}</Link>
+                      <div className="text-xs text-muted-foreground">{farmer.code}</div>
+                    </TableCell>
+                    <TableCell>{farmer.production?.culture ?? (farmer.parcels[0]?.cultures.join(", ") || "—")}</TableCell>
+                    <TableCell className="whitespace-nowrap">{farmer.area > 0 ? fmtHa(farmer.area) : "—"}</TableCell>
+                    <TableCell>
+                      {farmer.production ? (
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap ${phaseColors[farmer.production.current_phase]}`}>
+                          {farmer.production.current_phase}
+                        </span>
+                      ) : <span className="text-xs text-muted-foreground">—</span>}
                     </TableCell>
                     <TableCell>
-                      <div className="flex items-center gap-1"><Users className="h-3.5 w-3.5 text-muted-foreground" /><span>{visit.farmersPresent}</span></div>
+                      <div className="flex items-center gap-2 min-w-[120px]">
+                        <Progress value={farmer.production?.progress ?? 0} className="h-2" />
+                        <span className="text-xs text-muted-foreground">{farmer.production?.progress ?? 0}%</span>
+                      </div>
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">{visit.observations}</TableCell>
-                  </motion.tr>
+                    <TableCell>
+                      <div className="flex items-center gap-1 whitespace-nowrap">{trackingIcon[farmer.tracking]}<span className="text-xs">{TRACKING_LABELS[farmer.tracking]}</span></div>
+                    </TableCell>
+                    <TableCell className="text-center">{fmt(farmer.visits)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground max-w-[200px] truncate" title={farmer.last_note ?? undefined}>{farmer.last_note ?? "—"}</TableCell>
+                    {canTrack && (
+                      <TableCell>
+                        <div className="flex items-center gap-1 justify-center">
+                          <Button size="sm" variant="outline" className="h-8 gap-1 text-xs" onClick={() => onPhase(farmer)}>
+                            <ClipboardEdit className="h-3.5 w-3.5" /> Fase
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 gap-1 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
+                            onClick={() => onIssue(farmer)}
+                            disabled={!farmer.production}
+                            title={farmer.production ? undefined : "Registe primeiro uma fase para poder reportar problemas."}
+                          >
+                            <AlertCircle className="h-3.5 w-3.5" /> Problema
+                          </Button>
+                        </div>
+                      </TableCell>
+                    )}
+                  </TableRow>
                 ))}
               </TableBody>
             </Table>
           </div>
+          <Pagination page={page} lastPage={data?.meta.last_page ?? 1} from={data?.meta.from} to={data?.meta.to} total={data?.meta.total ?? 0} onPage={setPage} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function LogsTab({ ecaId }: { ecaId: string }) {
+  const [issuesOnly, setIssuesOnly] = useState(false);
+  const [page, setPage] = useState(1);
+
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: [...ECAS_KEY, "detail", ecaId, "logs", { issuesOnly, page }],
+    queryFn: () => ecasApi.logs(ecaId, { issues_only: issuesOnly, page, per_page: 20 }),
+    placeholderData: keepPreviousData,
+    retry: retryUnlessFinal,
+  });
+  const logs = data?.data ?? [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center space-x-2">
+        <Checkbox id="issuesOnly" checked={issuesOnly} onCheckedChange={(c) => { setIssuesOnly(c === true); setPage(1); }} />
+        <Label htmlFor="issuesOnly" className="text-sm cursor-pointer">Mostrar só problemas</Label>
+      </div>
+      {isLoading ? (
+        <div className="space-y-3">{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-20 w-full" />)}</div>
+      ) : error ? (
+        <ErrorState
+          title="Não foi possível carregar os registos"
+          description={getErrorMessage(error)}
+          error={error instanceof Error ? error : null}
+          onRetry={error instanceof ApiError && error.status === 403 ? undefined : () => refetch()}
+        />
+      ) : logs.length === 0 ? (
+        <Card className="p-12 text-center">
+          <FileText className="h-10 w-10 text-muted-foreground mx-auto mb-3" />
+          <p className="font-medium">{issuesOnly ? "Nenhum problema reportado" : "Nenhum registo do técnico"}</p>
+          <p className="text-sm text-muted-foreground mt-1">Use os botões "Fase" ou "Problema" no separador Acompanhamento.</p>
+        </Card>
+      ) : (
+        <>
+          <div className="space-y-3">
+            {logs.map((log) => {
+              const Icon = phaseIcons[log.phase] ?? Sprout;
+              const hasIssue = !!log.issue_type;
+              return (
+                <Card key={log.id} className={`p-4 ${hasIssue ? "border-destructive/30" : ""}`}>
+                  <div className="flex items-start gap-3">
+                    <div className={`h-9 w-9 rounded-full flex items-center justify-center shrink-0 ${hasIssue ? "bg-destructive/10" : phaseColors[log.phase] ?? "bg-muted"}`}>
+                      {hasIssue ? <AlertCircle className="h-4 w-4 text-destructive" /> : <Icon className="h-4 w-4" />}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {log.farmer ? (
+                          <Link to={`/agricultores/${log.farmer.id}`} className="font-semibold text-sm hover:underline">{log.farmer.full_name}</Link>
+                        ) : <span className="font-semibold text-sm">Agricultor removido</span>}
+                        <Badge variant="outline" className="text-xs">{log.phase}</Badge>
+                        {hasIssue && <Badge variant="destructive" className="text-xs">{log.issue_type}</Badge>}
+                        {hasIssue && log.issue_severity && (
+                          <Badge variant={log.issue_severity === "Alta" || log.issue_severity === "Crítica" ? "destructive" : "secondary"} className="text-xs">
+                            {log.issue_severity}
+                          </Badge>
+                        )}
+                        <span className="text-xs text-muted-foreground">{fmtDate(log.phase_date)}</span>
+                      </div>
+                      <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1 flex-wrap">
+                        <MapPin className="h-3 w-3" />
+                        {log.parcel_code ? `Parcela ${log.parcel_code}` : "Sem parcela"}
+                        {log.production && ` • ${log.production.culture}`}
+                        {log.recorded_by && ` • Registado por ${log.recorded_by}`}
+                      </p>
+                      {log.notes && <p className="text-sm text-muted-foreground mt-1 whitespace-pre-line">{log.notes}</p>}
+                      {log.tech_note && (
+                        <p className="text-xs mt-1 flex items-center gap-1">
+                          <FileText className="h-3 w-3 text-primary" />
+                          <span className="text-primary font-medium">Nota técnica:</span> {log.tech_note}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+          <Pagination page={page} lastPage={data?.meta.last_page ?? 1} from={data?.meta.from} to={data?.meta.to} total={data?.meta.total ?? 0} onPage={setPage} />
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ─────────────────────────── Página ─────────────────────────── */
+
+const EscolaDetalhe = () => {
+  const { id = "" } = useParams();
+  const { hasPermission } = useAuth();
+  const [phaseFarmer, setPhaseFarmer] = useState<EcaFarmer | null>(null);
+  const [issueFarmer, setIssueFarmer] = useState<EcaFarmer | null>(null);
+
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
+    queryKey: [...ECAS_KEY, "detail", id],
+    queryFn: () => ecasApi.show(id),
+    enabled: !!id,
+    retry: retryUnlessFinal,
+  });
+
+  if (isLoading) {
+    return (
+      <div className="space-y-6">
+        <Skeleton className="h-4 w-72" />
+        <div className="flex items-center gap-4">
+          <Skeleton className="h-10 w-10 rounded-md" />
+          <div className="space-y-2"><Skeleton className="h-7 w-56" /><Skeleton className="h-4 w-80" /></div>
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-[88px]" />)}
+        </div>
+        <Skeleton className="h-32 w-full" />
+        <Skeleton className="h-64 w-full" />
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    const status = error instanceof ApiError ? error.status : 0;
+    return (
+      <div className="space-y-6">
+        <Link to="/escolas">
+          <Button variant="ghost" className="gap-2"><ArrowLeft className="h-4 w-4" />Voltar às Escolas de Campo</Button>
+        </Link>
+        {status === 404 ? (
+          <EmptyState icon={MapPin} title="Escola de campo não encontrada" description="A escola pedida não existe ou foi removida. Volte à lista e escolha outra escola." />
+        ) : (
+          <Card>
+            <ErrorState
+              title={status === 403 ? "Sem acesso a esta escola de campo" : "Não foi possível carregar a escola de campo"}
+              description={getErrorMessage(error)}
+              error={error instanceof Error ? error : null}
+              onRetry={status === 403 ? undefined : () => refetch()}
+            />
+            {isFetching && <p className="pb-6 text-center text-xs text-muted-foreground">A tentar novamente…</p>}
+          </Card>
+        )}
+      </div>
+    );
+  }
+
+  const { data: eca, stats } = data;
+  const province = eca.municipality?.province;
+  const provinceLink = province?.slug ? `/escolas/provincia/${province.slug}` : "/escolas";
+  const canSeeFarmers = hasPermission("farmers.view");
+  const canTrack = hasPermission("farmers.update");
+  const location = [eca.village, eca.municipality?.name, province?.name].filter(Boolean).join(", ");
+
+  const financial = stats.finance
+    ? {
+        recebido: stats.finance.received,
+        gasto: stats.finance.spent,
+        saldo: stats.finance.balance,
+        beneficiarios: stats.finance.beneficiaries,
+        totalFarmers: stats.finance.farmers,
+        utilizationPct: stats.finance.utilization_pct,
+      }
+    : null;
+
+  const summaryCards = [
+    { label: "Agricultores inscritos", value: fmt(stats.farmers.total), hint: `${fmt(stats.farmers.women)} mulheres • ${fmt(stats.farmers.men)} homens` },
+    { label: "Área das parcelas", value: fmtHa(stats.parcels.area), hint: `${fmt(stats.parcels.total)} parcelas` },
+    { label: "Ciclos ativos", value: fmt(stats.active_cycles), hint: `${fmt(stats.tracking.concluido)} concluídos` },
+    { label: "Visitas do mês", value: fmt(stats.visits_this_month), hint: `${fmt(stats.issues)} problemas reportados` },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <Breadcrumb>
+        <BreadcrumbList>
+          <BreadcrumbItem><BreadcrumbLink asChild><Link to="/escolas">Escolas de Campo</Link></BreadcrumbLink></BreadcrumbItem>
+          {province && (
+            <>
+              <BreadcrumbSeparator />
+              <BreadcrumbItem><BreadcrumbLink asChild><Link to={provinceLink}>{province.name}</Link></BreadcrumbLink></BreadcrumbItem>
+            </>
+          )}
+          <BreadcrumbSeparator />
+          <BreadcrumbItem><BreadcrumbPage>{eca.name}</BreadcrumbPage></BreadcrumbItem>
+        </BreadcrumbList>
+      </Breadcrumb>
+
+      <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+        <div className="flex items-center gap-4 flex-1 min-w-0">
+          <Link to={provinceLink}>
+            <Button variant="ghost" size="icon" aria-label={`Voltar para ${province?.name ?? "Escolas de Campo"}`}><ArrowLeft className="h-4 w-4" /></Button>
+          </Link>
+          <div className="min-w-0">
+            <div className="flex items-center gap-3 flex-wrap">
+              <h1 className="page-title">{eca.name}</h1>
+              <Badge variant={eca.status === "active" ? "default" : "secondary"}>{ECA_STATUS_LABELS[eca.status] ?? eca.status}</Badge>
+            </div>
+            <div className="flex items-center gap-x-4 gap-y-1 flex-wrap text-sm text-muted-foreground mt-1">
+              <span className="flex items-center gap-1"><MapPin className="h-3.5 w-3.5" />{location || "Localização não registada"}</span>
+              <span className="flex items-center gap-1"><User className="h-3.5 w-3.5" />Técnico: {eca.technician || "não atribuído"}</span>
+            </div>
+          </div>
+        </div>
+        <Link to={`/escolas/${eca.id}/ficha`}>
+          <Button variant="outline" className="gap-2"><Printer className="h-4 w-4" />Ficha da Escola</Button>
+        </Link>
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        {summaryCards.map((c) => (
+          <Card key={c.label}>
+            <CardContent className="p-4">
+              <p className="text-xs text-muted-foreground">{c.label}</p>
+              <p className="text-2xl font-bold">{c.value}</p>
+              <p className="text-[11px] text-muted-foreground mt-0.5">{c.hint}</p>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      {financial && <FinancialSummaryCards title={`Resumo Financeiro — ${eca.name}`} data={financial} />}
+
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base">Distribuição por fase de produção</CardTitle></CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            {stats.phases.map(({ phase, farmers }) => {
+              const Icon = phaseIcons[phase] ?? Sprout;
+              return (
+                <div key={phase} className={`rounded-lg p-3 text-center ${phaseColors[phase] ?? "bg-muted"}`}>
+                  <Icon className="h-5 w-5 mx-auto mb-1" />
+                  <p className="text-xs font-medium">{phase}</p>
+                  <p className="text-xl font-bold">{fmt(farmers)}</p>
+                </div>
+              );
+            })}
+          </div>
+          {stats.tracking.sem_producao > 0 && (
+            <p className="text-xs text-muted-foreground mt-3">
+              {fmt(stats.tracking.sem_producao)} agricultores ainda sem produção registada.
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Tabs defaultValue={canSeeFarmers ? "acompanhamento" : "resumo"}>
+        <TabsList className="flex-wrap h-auto">
+          {canSeeFarmers && <TabsTrigger value="acompanhamento">Acompanhamento ({fmt(stats.farmers.total)})</TabsTrigger>}
+          {canSeeFarmers && <TabsTrigger value="registos">Registos do técnico ({fmt(stats.logs)})</TabsTrigger>}
+          <TabsTrigger value="visitas">Visitas</TabsTrigger>
+          <TabsTrigger value="resumo">Resumo</TabsTrigger>
+        </TabsList>
+
+        {canSeeFarmers && (
+          <TabsContent value="acompanhamento">
+            <FarmersTab ecaId={eca.id} tracking={stats.tracking} canTrack={canTrack} onPhase={setPhaseFarmer} onIssue={setIssueFarmer} />
+          </TabsContent>
+        )}
+
+        {canSeeFarmers && (
+          <TabsContent value="registos">
+            <LogsTab ecaId={eca.id} />
+          </TabsContent>
+        )}
+
+        <TabsContent value="visitas" className="space-y-4">
+          {stats.visits.length === 0 ? (
+            <Card className="p-12 text-center">
+              <Users className="h-10 w-10 text-muted-foreground mx-auto mb-3" />
+              <p className="font-medium">Sem visitas registadas</p>
+              <p className="text-sm text-muted-foreground mt-1">Cada dia com registos de fase ou problemas conta como uma visita.</p>
+            </Card>
+          ) : (
+            <div className="rounded-md border overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Data</TableHead>
+                    <TableHead>Tipo</TableHead>
+                    <TableHead>Agricultores acompanhados</TableHead>
+                    <TableHead>Registos</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {stats.visits.map((visit) => (
+                    <TableRow key={visit.date}>
+                      <TableCell className="font-medium">{fmtDate(visit.date)}</TableCell>
+                      <TableCell>
+                        {visit.issues > 0
+                          ? <Badge variant="destructive">{fmt(visit.issues)} {visit.issues === 1 ? "problema" : "problemas"}</Badge>
+                          : <Badge variant="outline">Acompanhamento</Badge>}
+                      </TableCell>
+                      <TableCell><span className="flex items-center gap-1"><Users className="h-3.5 w-3.5 text-muted-foreground" />{fmt(visit.farmers)}</span></TableCell>
+                      <TableCell>{fmt(visit.records)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
         </TabsContent>
 
-        {/* Resumo Tab */}
         <TabsContent value="resumo" className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <Card>
-              <CardHeader><CardTitle className="text-base">Informações da Escola</CardTitle></CardHeader>
-              <CardContent className="space-y-3">
+              <CardHeader><CardTitle className="text-base">Informações da escola</CardTitle></CardHeader>
+              <CardContent>
                 <div className="grid grid-cols-2 gap-y-2 text-sm">
-                  <span className="text-muted-foreground">Província:</span><span className="font-medium">{school.province}</span>
-                  <span className="text-muted-foreground">Município:</span><span className="font-medium">{school.municipality}</span>
-                  <span className="text-muted-foreground">Aldeia:</span><span className="font-medium">{school.village}</span>
-                  <span className="text-muted-foreground">Data Criação:</span><span className="font-medium">{school.createdAt}</span>
-                  <span className="text-muted-foreground">Estado:</span><span className="font-medium">{school.status}</span>
+                  <span className="text-muted-foreground">Província:</span><span className="font-medium">{province?.name ?? "—"}</span>
+                  <span className="text-muted-foreground">Município:</span><span className="font-medium">{eca.municipality?.name ?? "—"}</span>
+                  <span className="text-muted-foreground">Aldeia:</span><span className="font-medium">{eca.village || "—"}</span>
+                  <span className="text-muted-foreground">Área declarada:</span><span className="font-medium">{eca.total_area ? fmtHa(eca.total_area) : "—"}</span>
+                  <span className="text-muted-foreground">Data de criação:</span><span className="font-medium">{fmtDate(eca.created_at)}</span>
+                  <span className="text-muted-foreground">Estado:</span><span className="font-medium">{ECA_STATUS_LABELS[eca.status] ?? eca.status}</span>
                 </div>
               </CardContent>
             </Card>
             <Card>
-              <CardHeader><CardTitle className="text-base">Técnico Responsável</CardTitle></CardHeader>
-              <CardContent className="space-y-3">
+              <CardHeader><CardTitle className="text-base">Técnico responsável</CardTitle></CardHeader>
+              <CardContent>
                 <div className="grid grid-cols-2 gap-y-2 text-sm">
-                  <span className="text-muted-foreground">Nome:</span><span className="font-medium">{school.technician}</span>
-                  <span className="text-muted-foreground">Telefone:</span><span className="font-medium">{school.technicianPhone}</span>
-                  <span className="text-muted-foreground">Total Visitas:</span><span className="font-medium">{school.visits.length}</span>
-                  <span className="text-muted-foreground">Agricultores:</span><span className="font-medium">{school.totalFarmers}</span>
+                  <span className="text-muted-foreground">Nome:</span><span className="font-medium">{eca.technician || "Não atribuído"}</span>
+                  <span className="text-muted-foreground">Telefone:</span>
+                  <span className="font-medium">
+                    {eca.technician_phone
+                      ? <a href={`tel:${eca.technician_phone}`} className="inline-flex items-center gap-1 text-primary hover:underline"><Phone className="h-3 w-3" />{eca.technician_phone}</a>
+                      : "—"}
+                  </span>
+                  <span className="text-muted-foreground">Dias de visita:</span><span className="font-medium">{fmt(stats.visits.length)}</span>
+                  <span className="text-muted-foreground">Agricultores com PATEC:</span><span className="font-medium">{fmt(stats.farmers.with_patec)} de {fmt(stats.farmers.total)}</span>
                 </div>
               </CardContent>
             </Card>
             <Card className="md:col-span-2">
-              <CardHeader><CardTitle className="text-base">Culturas Acompanhadas</CardTitle></CardHeader>
+              <CardHeader><CardTitle className="text-base">Culturas acompanhadas</CardTitle></CardHeader>
               <CardContent>
-                <div className="flex flex-wrap gap-2">
-                  {[...new Set(school.farmers.map((f) => f.culture))].map((culture: string) => {
-                    const count = school.farmers.filter((f) => f.culture === culture).length;
-                    return (
+                {stats.cultures.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">Ainda não há produção registada nesta escola.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {stats.cultures.map(({ culture, farmers }) => (
                       <Badge key={culture} variant="outline" className="gap-1 px-3 py-1">
-                        <Wheat className="h-3 w-3" />{culture} ({count})
+                        <Wheat className="h-3 w-3" />{culture} ({fmt(farmers)})
                       </Badge>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                )}
               </CardContent>
             </Card>
           </div>
         </TabsContent>
       </Tabs>
 
-      {/* Dialog: Actualizar Fase de Produção */}
-      <Dialog open={phaseDialogOpen} onOpenChange={setPhaseDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <ClipboardEdit className="h-5 w-5 text-primary" />
-              Actualizar Fase de Produção
-            </DialogTitle>
-          </DialogHeader>
-
-          {selectedFarmer && (
-            <div className="space-y-4">
-              {/* Farmer info */}
-              <div className="flex items-center gap-3 p-3 rounded-lg bg-muted/50">
-                <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center">
-                  <User className="h-5 w-5 text-primary" />
-                </div>
-                <div>
-                  <p className="font-semibold text-sm">{selectedFarmer.name}</p>
-                  <p className="text-xs text-muted-foreground">{selectedFarmer.culture} • {selectedFarmer.area} • Fase actual: {selectedFarmer.currentPhase}</p>
-                </div>
-              </div>
-              {/* Parcel select */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label>Parcela *</Label>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 text-xs gap-1"
-                    onClick={() => {
-                      setIsNewParcel(!isNewParcel);
-                      if (!isNewParcel) {
-                        setPhaseForm((f) => ({ ...f, parcel: "" }));
-                      } else {
-                        setNewParcelForm({ area: "", lat: "", lon: "", culture: "" });
-                      }
-                    }}
-                  >
-                    {isNewParcel ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
-                    {isNewParcel ? "Cancelar" : "Nova Parcela"}
-                  </Button>
-                </div>
-
-                {!isNewParcel ? (
-                  <>
-                    <Select value={phaseForm.parcel} onValueChange={(v) => setPhaseForm((f) => ({ ...f, parcel: v }))}>
-                      <SelectTrigger><SelectValue placeholder="Selecionar parcela" /></SelectTrigger>
-                      <SelectContent>
-                        {selectedFarmer.parcels.map((p) => (
-                          <SelectItem key={p.label} value={p.label}>
-                            {p.label} — {p.area} ({p.culture})
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    {phaseForm.parcel && (() => {
-                      const sel = selectedFarmer.parcels.find(p => p.label === phaseForm.parcel);
-                      return sel ? (
-                        <div className="flex items-center gap-3 text-xs text-muted-foreground bg-muted/50 rounded p-2">
-                          <MapPin className="h-3.5 w-3.5 text-primary flex-shrink-0" />
-                          <span><strong>{sel.label}</strong> • {sel.area} • {sel.culture} • GPS: {sel.lat}, {sel.lon}</span>
-                        </div>
-                      ) : null;
-                    })()}
-                  </>
-                ) : (
-                  <div className="space-y-3 p-3 rounded-lg border border-primary/20 bg-primary/5">
-                    <div className="flex items-center gap-2 text-sm font-medium text-primary">
-                      <Plus className="h-4 w-4" />
-                      Nova Parcela — P{selectedFarmer.parcels.length + 1}
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label className="text-xs">Dimensão (ha) *</Label>
-                        <Input
-                          placeholder="Ex: 1.5 ha"
-                          value={newParcelForm.area}
-                          onChange={(e) => setNewParcelForm((f) => ({ ...f, area: e.target.value }))}
-                          className="h-9"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">Cultura *</Label>
-                        <Input
-                          placeholder="Ex: Milho"
-                          value={newParcelForm.culture}
-                          onChange={(e) => setNewParcelForm((f) => ({ ...f, culture: e.target.value }))}
-                          className="h-9"
-                        />
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label className="text-xs">Latitude (GPS) *</Label>
-                        <Input
-                          placeholder="Ex: -12.5678"
-                          value={newParcelForm.lat}
-                          onChange={(e) => setNewParcelForm((f) => ({ ...f, lat: e.target.value }))}
-                          className="h-9"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">Longitude (GPS) *</Label>
-                        <Input
-                          placeholder="Ex: 14.2345"
-                          value={newParcelForm.lon}
-                          onChange={(e) => setNewParcelForm((f) => ({ ...f, lon: e.target.value }))}
-                          className="h-9"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Phase select */}
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <Label>Nova Fase *</Label>
-                  <Select value={phaseForm.phase} onValueChange={(v) => setPhaseForm((f) => ({ ...f, phase: v }))}>
-                    <SelectTrigger><SelectValue placeholder="Selecionar fase" /></SelectTrigger>
-                    <SelectContent>
-                      {phaseOrder.map((p) => (
-                        <SelectItem key={p} value={p}>{p}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-2">
-                  <Label>Data *</Label>
-                  <Input type="date" value={phaseForm.date} onChange={(e) => setPhaseForm((f) => ({ ...f, date: e.target.value }))} />
-                </div>
-              </div>
-
-              {/* Observations */}
-              <div className="space-y-2">
-                <Label>Observações do campo *</Label>
-                <Textarea
-                  placeholder="Descreva o estado actual da cultura, condições do terreno, etc."
-                  value={phaseForm.observations}
-                  onChange={(e) => setPhaseForm((f) => ({ ...f, observations: e.target.value }))}
-                  rows={3}
-                />
-              </div>
-
-              {/* Tech note */}
-              <div className="space-y-2">
-                <Label>Nota técnica / Recomendação</Label>
-                <Textarea
-                  placeholder="Recomendações técnicas para o produtor..."
-                  value={phaseForm.techNote}
-                  onChange={(e) => setPhaseForm((f) => ({ ...f, techNote: e.target.value }))}
-                  rows={2}
-                />
-              </div>
-
-              {/* Issue checkbox */}
-              <div className="flex items-center space-x-2 p-3 rounded-lg border border-border">
-                <Checkbox
-                  id="hasIssue"
-                  checked={phaseForm.hasIssue}
-                  onCheckedChange={(checked) => setPhaseForm((f) => ({ ...f, hasIssue: checked === true }))}
-                />
-                <Label htmlFor="hasIssue" className="text-sm cursor-pointer flex items-center gap-1.5">
-                  <AlertTriangle className="h-4 w-4 text-destructive" />
-                  Reportar problema nesta fase
-                </Label>
-              </div>
-
-              {/* Issue details (conditional) */}
-              {phaseForm.hasIssue && (
-                <div className="space-y-3 p-3 rounded-lg border border-destructive/20 bg-destructive/5">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-2">
-                      <Label className="text-xs">Tipo de Problema</Label>
-                      <Select value={phaseForm.issueType} onValueChange={(v) => setPhaseForm((f) => ({ ...f, issueType: v }))}>
-                        <SelectTrigger className="h-9"><SelectValue placeholder="Selecionar" /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="Pragas">Pragas</SelectItem>
-                          <SelectItem value="Doenças">Doenças</SelectItem>
-                          <SelectItem value="Seca">Seca / Falta de água</SelectItem>
-                          <SelectItem value="Inundação">Inundação</SelectItem>
-                          <SelectItem value="Ervas daninhas">Ervas daninhas</SelectItem>
-                          <SelectItem value="Solo pobre">Solo pobre / Nutrientes</SelectItem>
-                          <SelectItem value="Animais">Danos por animais</SelectItem>
-                          <SelectItem value="Vento">Danos por vento</SelectItem>
-                          <SelectItem value="Sementes">Qualidade das sementes</SelectItem>
-                          <SelectItem value="Outro">Outro</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="space-y-2">
-                      <Label className="text-xs">Severidade</Label>
-                      <Select value={phaseForm.issueSeverity} onValueChange={(v) => setPhaseForm((f) => ({ ...f, issueSeverity: v }))}>
-                        <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="Baixa">Baixa</SelectItem>
-                          <SelectItem value="Média">Média</SelectItem>
-                          <SelectItem value="Alta">Alta</SelectItem>
-                          <SelectItem value="Crítica">Crítica</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    <Label className="text-xs">Descrição do problema</Label>
-                    <Textarea
-                      placeholder="Descreva o problema observado em detalhe..."
-                      value={phaseForm.issueDescription}
-                      onChange={(e) => setPhaseForm((f) => ({ ...f, issueDescription: e.target.value }))}
-                      rows={2}
-                      className="text-sm"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Photo placeholder */}
-              <div className="space-y-2">
-                <Label className="text-xs">Fotos (opcional)</Label>
-                <div className="border-2 border-dashed border-border rounded-lg p-4 text-center cursor-pointer hover:border-primary/40 transition-colors">
-                  <Camera className="h-6 w-6 text-muted-foreground mx-auto mb-1" />
-                  <p className="text-xs text-muted-foreground">Clique para anexar fotos do campo</p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPhaseDialogOpen(false)} disabled={savingPhase}>Cancelar</Button>
-            <Button onClick={submitPhaseUpdate} disabled={savingPhase} className="gap-2">
-              {savingPhase ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              Registar Fase
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Dialog: Reportar Problema */}
-      <Dialog open={issueDialogOpen} onOpenChange={setIssueDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <AlertCircle className="h-5 w-5 text-destructive" />
-              Reportar Problema na Produção
-            </DialogTitle>
-          </DialogHeader>
-
-          {selectedFarmer && (
-            <div className="space-y-4">
-              {/* Farmer info */}
-              <div className="flex items-center gap-3 p-3 rounded-lg bg-destructive/5 border border-destructive/20">
-                <div className="h-10 w-10 rounded-full bg-destructive/10 flex items-center justify-center">
-                  <User className="h-5 w-5 text-destructive" />
-                </div>
-                <div>
-                  <p className="font-semibold text-sm">{selectedFarmer.name}</p>
-                  <p className="text-xs text-muted-foreground">{selectedFarmer.culture} • {selectedFarmer.area} • Fase: {selectedFarmer.currentPhase}</p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <Label>Tipo de Problema *</Label>
-                  <Select value={issueForm.type} onValueChange={(v) => setIssueForm((f) => ({ ...f, type: v }))}>
-                    <SelectTrigger><SelectValue placeholder="Selecionar" /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="Pragas">Pragas</SelectItem>
-                      <SelectItem value="Doenças">Doenças</SelectItem>
-                      <SelectItem value="Seca">Seca / Falta de água</SelectItem>
-                      <SelectItem value="Inundação">Inundação</SelectItem>
-                      <SelectItem value="Ervas daninhas">Ervas daninhas</SelectItem>
-                      <SelectItem value="Solo pobre">Solo pobre / Nutrientes</SelectItem>
-                      <SelectItem value="Danos por animais">Danos por animais</SelectItem>
-                      <SelectItem value="Perda total">Perda total da cultura</SelectItem>
-                      <SelectItem value="Qualidade das sementes">Qualidade das sementes</SelectItem>
-                      <SelectItem value="Outro">Outro</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-2">
-                  <Label>Severidade *</Label>
-                  <Select value={issueForm.severity} onValueChange={(v) => setIssueForm((f) => ({ ...f, severity: v }))}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="Baixa">Baixa — Impacto mínimo</SelectItem>
-                      <SelectItem value="Média">Média — Redução parcial</SelectItem>
-                      <SelectItem value="Alta">Alta — Risco de perda significativa</SelectItem>
-                      <SelectItem value="Crítica">Crítica — Perda total iminente</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <Label>Descrição detalhada do problema *</Label>
-                <Textarea
-                  placeholder="Descreva os sintomas observados, extensão do dano, partes da parcela afectadas..."
-                  value={issueForm.description}
-                  onChange={(e) => setIssueForm((f) => ({ ...f, description: e.target.value }))}
-                  rows={3}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>Área afectada (estimativa)</Label>
-                <Input
-                  placeholder="Ex: 30% da parcela, 0.5 ha..."
-                  value={issueForm.affectedArea}
-                  onChange={(e) => setIssueForm((f) => ({ ...f, affectedArea: e.target.value }))}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>Acções já tomadas</Label>
-                <Textarea
-                  placeholder="Que medidas foram tomadas pelo produtor ou técnico..."
-                  value={issueForm.actionTaken}
-                  onChange={(e) => setIssueForm((f) => ({ ...f, actionTaken: e.target.value }))}
-                  rows={2}
-                />
-              </div>
-
-              <div className="flex items-center space-x-2 p-3 rounded-lg border border-border">
-                <Checkbox
-                  id="needsSupport"
-                  checked={issueForm.needsSupport}
-                  onCheckedChange={(checked) => setIssueForm((f) => ({ ...f, needsSupport: checked === true }))}
-                />
-                <Label htmlFor="needsSupport" className="text-sm cursor-pointer">
-                  Necessita apoio adicional / intervenção urgente
-                </Label>
-              </div>
-
-              {/* Photo placeholder */}
-              <div className="space-y-2">
-                <Label className="text-xs">Fotos do problema (recomendado)</Label>
-                <div className="border-2 border-dashed border-destructive/30 rounded-lg p-4 text-center cursor-pointer hover:border-destructive/50 transition-colors">
-                  <Camera className="h-6 w-6 text-destructive/60 mx-auto mb-1" />
-                  <p className="text-xs text-muted-foreground">Anexar fotos mostrando o problema</p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setIssueDialogOpen(false)} disabled={savingIssue}>Cancelar</Button>
-            <Button variant="destructive" onClick={submitIssueReport} disabled={savingIssue} className="gap-2">
-              {savingIssue ? <Loader2 className="h-4 w-4 animate-spin" /> : <AlertCircle className="h-4 w-4" />}
-              Reportar Problema
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PhaseDialog ecaId={eca.id} farmer={phaseFarmer} onClose={() => setPhaseFarmer(null)} />
+      <IssueDialog ecaId={eca.id} farmer={issueFarmer} onClose={() => setIssueFarmer(null)} />
     </div>
   );
 };

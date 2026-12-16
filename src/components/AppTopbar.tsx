@@ -9,7 +9,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import NotificationBell from "@/components/NotificationBell";
-import UserMenu from "@/components/UserMenu";
+import UserMenu, { type UserMenuProps } from "@/components/UserMenu";
 import { Separator } from "@/components/ui/separator";
 import { Fragment, useMemo } from "react";
 
@@ -42,27 +42,43 @@ const ROUTE_LABELS: Record<string, string> = {
   instalar: "Instalar App",
 };
 
-const labelFor = (segment: string) => {
-  if (ROUTE_LABELS[segment]) return ROUTE_LABELS[segment];
+const labelFor = (segment: string, labels: Record<string, string>) => {
+  if (labels[segment]) return labels[segment];
   const spaced = segment.replace(/-/g, " ");
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 };
 
-const AppTopbar = () => {
+interface AppTopbarProps {
+  /** Raiz da área ("/" no backoffice, "/fornecedor" no portal): é o "Início" do breadcrumb. */
+  basePath?: string;
+  /** Nomes dos segmentos do URL no breadcrumb. */
+  labels?: Record<string, string>;
+  showNotifications?: boolean;
+  userMenu?: UserMenuProps;
+}
+
+/**
+ * Barra de topo: abrir/fechar a barra lateral, breadcrumb, notificações e
+ * utilizador. A mesma no backoffice e no portal do fornecedor.
+ */
+const AppTopbar = ({ basePath = "/", labels = ROUTE_LABELS, showNotifications = true, userMenu }: AppTopbarProps) => {
   const location = useLocation();
 
   const crumbs = useMemo(() => {
-    const segments = location.pathname.split("/").filter(Boolean);
-    if (segments.length === 0) return [{ label: "Dashboard", path: "/", isLast: true }];
+    const base = basePath.replace(/\/+$/, "");
+    const rest = location.pathname.startsWith(base) ? location.pathname.slice(base.length) : location.pathname;
+    const segments = rest.split("/").filter(Boolean);
+    const home = base || "/";
+    if (segments.length === 0) return [{ label: "Dashboard", path: home, isLast: true }];
     return [
-      { label: "Início", path: "/", isLast: false },
+      { label: "Início", path: home, isLast: false },
       ...segments.map((seg, i) => ({
-        label: labelFor(seg),
-        path: "/" + segments.slice(0, i + 1).join("/"),
+        label: labelFor(seg, labels),
+        path: base + "/" + segments.slice(0, i + 1).join("/"),
         isLast: i === segments.length - 1,
       })),
     ];
-  }, [location.pathname]);
+  }, [location.pathname, basePath, labels]);
 
   return (
     <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b border-border/70 bg-background/70 px-3 backdrop-blur-xl md:px-4 supports-[backdrop-filter]:bg-background/55">
@@ -102,9 +118,13 @@ const AppTopbar = () => {
       </Breadcrumb>
 
       <div className="flex items-center gap-1.5 ml-auto">
-        <NotificationBell />
-        <Separator orientation="vertical" className="mx-1 h-6" />
-        <UserMenu />
+        {showNotifications && (
+          <>
+            <NotificationBell />
+            <Separator orientation="vertical" className="mx-1 h-6" />
+          </>
+        )}
+        <UserMenu {...userMenu} />
       </div>
     </header>
   );

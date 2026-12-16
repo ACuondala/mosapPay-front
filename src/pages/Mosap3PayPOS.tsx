@@ -58,36 +58,28 @@ import {
 } from "@/components/ui/popover";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Ban, ShieldAlert, Send, LogOut } from "lucide-react";
-import {
-  api,
-  fetchAllApiPages,
-  getStoredUser,
-  invoiceSeriesApi,
-} from "@/integrations/api/client";
+import { getErrorMessage, getStoredUser } from "@/integrations/api/client";
+import { supplierPortalApi } from "@/integrations/api/supplierPortal";
 import { toast } from "sonner";
 import {
   InvoicePDF,
-  generateFiscalHash,
-  buildQRContent,
+  mergeInvoiceRecord,
   type InvoiceData,
 } from "@/components/InvoicePDF";
 import { classifyError, withRetry } from "@/lib/errorHandling";
-import {
-  FARMER_PAGE_SIZE,
-  buildFarmerOrParts,
-  shouldSearch,
-} from "@/lib/farmerSearch";
-import { computeSaldoFinal } from "@/lib/numberFormat";
+import { FARMER_PAGE_SIZE, shouldSearch } from "@/lib/farmerSearch";
 import {
   vendasApi,
   novaChaveParcela,
   VendaError,
+  type ProdutorPos,
   type VendaDto,
 } from "@/features/vendas/api";
 import { PlanoPagamento } from "@/features/vendas/PlanoPagamento";
 import { usePatecLabel } from "@/hooks/usePatecLabel";
 
 interface Farmer {
+  id: string;
   code: string;
   full_name: string;
   phone: string | null;
@@ -98,6 +90,28 @@ interface Farmer {
   valor_recebido: string | null;
   total_gasto: string | null;
   sim_status: string | null;
+  /** Motivo (da API) pelo qual não pode comprar; null = pode. */
+  bloqueio: string | null;
+  venda_em_aberto: ProdutorPos["venda_em_aberto"];
+}
+
+/** Produtor da API do POS no formato que o ecrã usa (telefone já mascarado). */
+function produtorParaFarmer(p: ProdutorPos): Farmer {
+  return {
+    id: p.id,
+    code: p.codigo,
+    full_name: p.nome,
+    phone: p.telefone,
+    patec: p.patec?.numero ?? null,
+    patec_code: p.patec?.codigo ?? null,
+    photo_frontal_url: null,
+    saldo_final: String(p.saldo_disponivel),
+    valor_recebido: null,
+    total_gasto: null,
+    sim_status: p.estado_sim,
+    bloqueio: p.bloqueio,
+    venda_em_aberto: p.venda_em_aberto,
+  };
 }
 
 export type PatecBlockReason =
@@ -106,6 +120,7 @@ export type PatecBlockReason =
   | "no_active_seasons"
   | "season_future"
   | "season_closed"
+  | "sem_patec"
   | "unknown_code";
 
 export interface PatecBlockDetail {
@@ -137,130 +152,6 @@ const fmtDate = (d: string) => {
   }
 };
 
-/** Verifica se o PATEC do agricultor está activo e dentro de uma época vigente.
- * Faz a verificação no cliente (com base nas tabelas patecs / agricultural_seasons /
- * patec_seasons) para devolver um motivo detalhado que possa ser apresentado ao
- * utilizador no POS. Se não houver patec_code (legacy) permite — retro-compatibilidade. */
-async function checkPatecAvailability(
-  patecCode: string | null,
-): Promise<PatecAvailability> {
-  if (!patecCode) return { ok: true };
-  try {
-    const patecList = await fetchAllApiPages<any>("/patec", {
-      code: patecCode,
-    });
-    const patec = patecList[0] ?? null;
-    if (!patec) {
-      return {
-        ok: false,
-        detail: {
-          reason: "unknown_code",
-          title: "Pacote não encontrado",
-          message: `O código de PATEC "${patecCode}" não existe no catálogo.`,
-          hint: "Verifique a configuração do produtor ou contacte um gestor.",
-        },
-      };
-    }
-    const p = patec as any;
-    if (!p.is_active) {
-      return {
-        ok: false,
-        detail: {
-          reason: "inactive_patec",
-          title: `Pacote ${p.code} desactivado`,
-          message: `O pacote "${p.name}" está actualmente desactivado pela administração.`,
-          hint: "Compras com este pacote estão suspensas até nova ativação.",
-          patecName: p.name,
-        },
-      };
-    }
-    const links = await fetchAllApiPages<any>("/patec-season", {
-      patec_id: p.id,
-    });
-    const seasonIds = links.map((l: any) => l.season_id);
-    if (seasonIds.length === 0) {
-      return {
-        ok: false,
-        detail: {
-          reason: "no_seasons",
-          title: `Sem período agrícola para ${p.code}`,
-          message: `O pacote "${p.name}" não está associado a nenhum período agrícola.`,
-          hint: "Peça ao gestor para vincular este pacote ao período agrícola actual.",
-          patecName: p.name,
-        },
-      };
-    }
-    const seasons = await fetchAllApiPages<any>("/agricultural-season", {
-      id_in: seasonIds.join(","),
-    });
-    const today = new Date().toISOString().slice(0, 10);
-    const all = seasons ?? [];
-    const active = all.filter((s: any) => s.is_active);
-    if (active.length === 0) {
-      return {
-        ok: false,
-        detail: {
-          reason: "no_active_seasons",
-          title: `Períodos inactivos para ${p.code}`,
-          message: `Todos os períodos agrícolas associados a "${p.name}" estão inactivos.`,
-          hint: "Peça ao gestor para activar um período ou vincular um novo.",
-          patecName: p.name,
-        },
-      };
-    }
-    const inWindow = active.find(
-      (s: any) => s.start_date <= today && today <= s.end_date,
-    );
-    if (inWindow)
-      return {
-        ok: true,
-        validity: {
-          code: p.code,
-          patecName: p.name,
-          seasonName: inWindow.name,
-          endDate: inWindow.end_date,
-        },
-      };
-    const future = active
-      .filter((s: any) => s.start_date > today)
-      .sort((a: any, b: any) => (a.start_date < b.start_date ? -1 : 1))[0];
-    if (future) {
-      return {
-        ok: false,
-        detail: {
-          reason: "season_future",
-          title: `Fora de período — ${p.code}`,
-          message: `O próximo período para "${p.name}" (${future.name}) só inicia em ${fmtDate(future.start_date)}.`,
-          hint: "As vendas só serão possíveis a partir dessa data.",
-          patecName: p.name,
-          nextSeason: { name: future.name, start_date: future.start_date },
-        },
-      };
-    }
-    const last = active
-      .filter((s: any) => s.end_date < today)
-      .sort((a: any, b: any) => (a.end_date > b.end_date ? -1 : 1))[0];
-    return {
-      ok: false,
-      detail: {
-        reason: "season_closed",
-        title: `Período encerrado — ${p.code}`,
-        message: last
-          ? `O período "${last.name}" para o pacote "${p.name}" terminou em ${fmtDate(last.end_date)}.`
-          : `O período agrícola para "${p.name}" já terminou.`,
-        hint: "Aguarde a abertura de um novo período para retomar as compras.",
-        patecName: p.name,
-        lastSeason: last
-          ? { name: last.name, end_date: last.end_date }
-          : undefined,
-      },
-    };
-  } catch (err) {
-    console.warn("checkPatecAvailability falhou:", err);
-    return { ok: true }; // fail-open para não bloquear vendas por erro de rede
-  }
-}
-
 interface Product {
   id: string;
   name: string;
@@ -279,9 +170,13 @@ interface PatecItemFull {
   id: string;
   name: string;
   category: string;
-  patec_number: number;
+  patec_number: number | null;
   base_quantity: number | null;
   unit: string | null;
+  /** Produto desta empresa que corresponde ao item (ligado pela API). */
+  product_id: string | null;
+  /** Quantidade do PATEC (máximo por venda), calculada pela API. */
+  recommended_qty: number;
 }
 
 interface CartItem {
@@ -383,7 +278,6 @@ const Mosap3PayPOS = ({
   >("idle");
   const [lastSaleId, setLastSaleId] = useState("");
   const [invoiceData, setInvoiceData] = useState<InvoiceData | null>(null);
-  const [invoiceHash, setInvoiceHash] = useState("");
   const [invoiceQR, setInvoiceQR] = useState("");
   const [showInvoice, setShowInvoice] = useState(false);
   // Sessão de vendedor (shiftContext presente) abre sempre em kiosk — é o
@@ -413,7 +307,6 @@ const Mosap3PayPOS = ({
   const [otpExpiresAt, setOtpExpiresAt] = useState<string | null>(null);
   const [otpMaskedPhone, setOtpMaskedPhone] = useState<string>("");
   const [otpCode, setOtpCode] = useState<string>("");
-  const [otpDevCode, setOtpDevCode] = useState<string | null>(null);
   const [otpSending, setOtpSending] = useState(false);
   const [otpVerifying, setOtpVerifying] = useState(false);
   const [otpStatus, setOtpStatus] = useState<
@@ -573,12 +466,8 @@ const Mosap3PayPOS = ({
 
     const poll = async () => {
       try {
-        const data = await api.post<{
-          success: boolean;
-          status: string;
-          attempts_left?: number;
-        }>("/functions/pos-otp-status", { otp_id: otpId });
-        if (cancelled || !data?.success) return;
+        const data = await vendasApi.estadoOtp(otpId);
+        if (cancelled) return;
 
         if (typeof data.attempts_left === "number")
           setOtpAttemptsLeft(data.attempts_left);
@@ -587,7 +476,7 @@ const Mosap3PayPOS = ({
         // Não sobrepor estados terminais locais (verifying/verified/sending)
         if (otpVerifyingRef.current || otpSendingRef.current) return;
 
-        if (remote === "usado" && otpStatus !== "verified") {
+        if ((remote === "usado" || remote === "verificado") && otpStatus !== "verified") {
           setOtpStatus("verified");
           clearOtpIdempotencyKey(otpId);
           toast.success("OTP verificado pelo backend.");
@@ -602,7 +491,7 @@ const Mosap3PayPOS = ({
               duration: 8000,
             });
           }
-        } else if (remote === "falhado" && otpStatus !== "failed") {
+        } else if (remote === "bloqueado" && otpStatus !== "failed") {
           setOtpStatus("failed");
           clearOtpIdempotencyKey(otpId);
           toast.error(
@@ -637,51 +526,15 @@ const Mosap3PayPOS = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [farmerId, cartSignature]);
 
-  // Validação automática de disponibilidade PATEC sempre que o produtor é
-  // identificado (ou o seu patec_code muda) — actualiza Alerts/Toast sem
-  // depender da tentativa de pagamento.
-  useEffect(() => {
-    if (!farmer) return;
-    let cancelled = false;
-    (async () => {
-      const availability = await checkPatecAvailability(farmerPatecCode);
-      if (cancelled) return;
-      if (availability.ok === false) {
-        setPatecBlock((prev) => {
-          const next = availability.detail;
-          if (
-            prev &&
-            prev.reason === next.reason &&
-            prev.title === next.title &&
-            prev.message === next.message
-          ) {
-            return prev;
-          }
-          toast.error(`${next.title} — ${next.message}`, {
-            id: `patec-block-${farmerId}`,
-            duration: 6000,
-          });
-          return next;
-        });
-      } else {
-        setPatecBlock(null);
-        setPatecValidity(availability.validity ?? null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [farmerId, farmerPatecCode]);
-
   // Toggle fullscreen API — com fallback para terminais sem suporte (ex: WebView Kwanza)
   const toggleFullscreen = useCallback(
     async (enable?: boolean) => {
-      const shouldEnable = enable ?? !kioskMode;
+      // O vendedor só trabalha em modo kiosk — nunca sai dele.
+      const shouldEnable = shiftContext ? true : (enable ?? !kioskMode);
       const fullscreenSupported =
         typeof document !== "undefined" &&
         (document.fullscreenEnabled ??
-          (document as any).webkitFullscreenEnabled ??
+          (document as Document & { webkitFullscreenEnabled?: boolean }).webkitFullscreenEnabled ??
           false);
       try {
         if (fullscreenSupported) {
@@ -696,11 +549,13 @@ const Mosap3PayPOS = ({
       }
       setKioskMode(shouldEnable);
     },
-    [kioskMode],
+    [kioskMode, shiftContext],
   );
 
   // Sync kiosk state when user exits fullscreen via browser (Esc on fullscreen)
+  // (só para o dono — o vendedor continua no kiosk, ver o efeito seguinte).
   useEffect(() => {
+    if (shiftContext) return;
     const handler = () => {
       // Só sincroniza quando o fullscreen API está em uso; ignora em terminais sem suporte
       if (
@@ -713,7 +568,30 @@ const Mosap3PayPOS = ({
     };
     document.addEventListener("fullscreenchange", handler);
     return () => document.removeEventListener("fullscreenchange", handler);
-  }, [kioskMode]);
+  }, [kioskMode, shiftContext]);
+
+  // Vendedor: o terminal abre sempre em kiosk. O browser só deixa entrar em
+  // ecrã inteiro com um gesto do utilizador, por isso pede-o no primeiro
+  // clique/tecla — e outra vez se ele sair do ecrã inteiro com Esc. A
+  // sobreposição kiosk mantém-se em qualquer caso.
+  useEffect(() => {
+    if (!shiftContext) return;
+    setKioskMode(true);
+    if (!document.fullscreenEnabled) return;
+    const enter = () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {
+          /* recusado pelo browser — a sobreposição kiosk continua */
+        });
+      }
+    };
+    window.addEventListener("pointerdown", enter);
+    window.addEventListener("keydown", enter);
+    return () => {
+      window.removeEventListener("pointerdown", enter);
+      window.removeEventListener("keydown", enter);
+    };
+  }, [shiftContext]);
 
   // Kiosk keyboard shortcuts
   useEffect(() => {
@@ -792,43 +670,46 @@ const Mosap3PayPOS = ({
     supplierHasSeries,
   ]);
 
+  // Empresa e catálogo vêm da sessão do portal (dono ou vendedor com turno).
   useEffect(() => {
-    if (forcedSupplierId) {
-      fetchAllApiPages<Supplier>("/supplier", { id: forcedSupplierId }).then(
-        (data) => {
-          setSuppliers(data);
-          setSelectedSupplierId(forcedSupplierId);
-        },
-      );
-      return;
-    }
-    fetchAllApiPages<Supplier>("/supplier", {
-      status: "Ativo",
-      order_by: "name",
-    }).then((data) => setSuppliers(data));
-  }, [forcedSupplierId]);
+    supplierPortalApi
+      .me()
+      .then(({ supplier }) => {
+        setSuppliers([{ id: supplier.id, name: supplier.name, nif: supplier.nif ?? undefined }]);
+        setSelectedSupplierId(supplier.id);
+      })
+      .catch((e) => toast.error("Não foi possível carregar a empresa", { description: getErrorMessage(e) }));
+  }, []);
+
+  const loadProducts = useCallback(() => {
+    supplierPortalApi
+      .products()
+      .then((list) =>
+        setProducts(
+          list
+            .filter((p) => p.status === "disponivel")
+            .map((p) => ({
+              id: p.id,
+              name: p.name,
+              category: p.category?.name ?? p.patec_category ?? "Outros",
+              unit: p.unit,
+              price: Number(p.price),
+              // Só o que se pode vender: stock − reservado em vendas por pagar.
+              stock: Number(p.available_stock ?? p.stock),
+              min_stock: Number(p.min_stock),
+              patec_number: p.patec?.legacy_number ?? null,
+              max_per_farmer_per_season: p.max_per_farmer_per_season,
+              iva_rate: Number(p.iva_rate),
+              supplier_id: p.supplier_id,
+            })),
+        ),
+      )
+      .catch((e) => toast.error("Não foi possível carregar os produtos", { description: getErrorMessage(e) }));
+  }, []);
 
   useEffect(() => {
-    if (selectedSupplierId) {
-      fetchAllApiPages<Product>("/supplier-product", {
-        supplier_id: selectedSupplierId,
-        status: "disponivel",
-        order_by: "name",
-      }).then((data) => setProducts(data));
-    }
-  }, [selectedSupplierId]);
-
-  useEffect(() => {
-    if (!selectedSupplierId) {
-      setSupplierHasSeries(null);
-      return;
-    }
-    setSupplierHasSeries(null);
-    invoiceSeriesApi
-      .list({ supplier_id: selectedSupplierId })
-      .then((series) => setSupplierHasSeries(series.length > 0))
-      .catch(() => setSupplierHasSeries(null));
-  }, [selectedSupplierId]);
+    if (selectedSupplierId) loadProducts();
+  }, [selectedSupplierId, loadProducts]);
 
   // Autocomplete suggestions as user types (search logic in src/lib/farmerSearch.ts)
   useEffect(() => {
@@ -846,106 +727,76 @@ const Mosap3PayPOS = ({
       return;
     }
     const timeout = setTimeout(async () => {
-      const orParts = buildFarmerOrParts(q);
-      const resp = await api.get<{ data: Farmer[]; meta: { total: number } }>(
-        "/farmer",
-        {
-          _or: orParts.join(","),
-          order_by: "full_name",
-          order_dir: "asc",
-          per_page: FARMER_PAGE_SIZE,
-          page: 1,
-        },
-      );
-      const rows = resp.data ?? [];
-      const count = resp.meta?.total ?? rows.length;
-      setFarmerSuggestions(rows);
-      setShowSuggestions(rows.length > 0);
-      setFarmerTotalCount(count);
-      setFarmerHasMore(rows.length === FARMER_PAGE_SIZE && count > rows.length);
+      try {
+        // A API pesquisa por código, BI, telefone ou nome (até 10 resultados).
+        const rows = (await vendasApi.produtores(q)).map(produtorParaFarmer);
+        setFarmerSuggestions(rows);
+        setShowSuggestions(rows.length > 0);
+        setFarmerTotalCount(rows.length);
+        setFarmerHasMore(false);
+      } catch (e) {
+        setFarmerSuggestions([]);
+        setShowSuggestions(false);
+        toast.error(getErrorMessage(e));
+      }
     }, 300);
     return () => clearTimeout(timeout);
   }, [farmerSearch, farmer]);
 
+  // A API devolve os 10 melhores resultados; refinar a pesquisa para mais.
   const loadMoreFarmerSuggestions = async () => {
-    const q = farmerSearch.trim();
-    if (!q || farmerLoadingMore || !farmerHasMore) return;
-    setFarmerLoadingMore(true);
-    try {
-      const orParts = buildFarmerOrParts(q);
-      const nextPage =
-        Math.floor(farmerSuggestions.length / FARMER_PAGE_SIZE) + 1;
-      const resp = await api.get<{ data: Farmer[] }>("/farmer", {
-        _or: orParts.join(","),
-        order_by: "full_name",
-        order_dir: "asc",
-        per_page: FARMER_PAGE_SIZE,
-        page: nextPage,
-      });
-      const rows = resp.data ?? [];
-      // Dedupe by code (defensive against ordering ties)
-      const existing = new Set(farmerSuggestions.map((f) => f.code));
-      const fresh = rows.filter((r) => !existing.has(r.code));
-      setFarmerSuggestions((prev) => [...prev, ...fresh]);
-      setFarmerHasMore(rows.length === FARMER_PAGE_SIZE);
-    } finally {
-      setFarmerLoadingMore(false);
-    }
+    setFarmerHasMore(false);
   };
 
   /**
-   * Saldo canónico = max(0, valor_recebido − total_gasto), lido directamente da tabela `farmers`.
-   * Mesma fórmula que o perfil, dashboard e relatórios — evita divergência entre POS e perfil.
+   * PATEC (disponibilidade e época), itens do PATEC ligados aos produtos
+   * desta empresa, compras da época e série de facturação — tudo da API.
    */
-  const fetchFarmerBalance = async (farmerCode: string) => {
-    const resp = await api.get<{
-      data: Array<{
-        valor_recebido: string | null;
-        total_gasto: string | null;
-      }>;
-    }>("/farmer", { code: farmerCode, per_page: 1 });
-    const data = resp.data?.[0] ?? null;
-    const balance = computeSaldoFinal(data?.valor_recebido, data?.total_gasto);
-    setFarmerBalance(balance);
-    return balance;
-  };
-
-  const loadPatecAndPurchases = async (f: Farmer): Promise<PatecItemFull[]> => {
-    let items: PatecItemFull[] = [];
-    if (f.patec) {
-      const raw = await fetchAllApiPages<PatecItemFull>("/patec-item", {
-        patec_number: f.patec,
-      });
-      const seen = new Set<string>();
-      items = raw.filter((item) => {
-        if (seen.has(item.id)) return false;
-        seen.add(item.id);
-        return true;
-      });
-      setPatecItems(items);
-    } else {
-      setPatecItems([]);
+  const loadFarmerContext = async (f: Farmer): Promise<PatecItemFull[]> => {
+    const ctx = await vendasApi.contexto(f.id);
+    setFarmerBalance(ctx.produtor.saldo_disponivel);
+    setSupplierHasSeries(ctx.pode_facturar);
+    if (!ctx.pode_facturar && ctx.motivo_sem_factura) {
+      toast.error(`Não é possível vender: ${ctx.motivo_sem_factura}.`);
     }
-
-    const sales = await fetchAllApiPages<{ id: string }>("/pos-sale", {
-      farmer_code: f.code,
-    });
-    if (sales.length > 0) {
-      const saleIds = sales.map((s) => s.id);
-      const saleItems = await fetchAllApiPages<{
-        product_id: string;
-        quantity: number;
-      }>("/pos-sale-item", { sale_id_in: saleIds.join(",") });
-      const purchases: Record<string, number> = {};
-      saleItems.forEach((item) => {
-        purchases[item.product_id] =
-          (purchases[item.product_id] || 0) + item.quantity;
+    const items: PatecItemFull[] = ctx.itens_patec.map((i) => ({
+      id: i.id,
+      name: i.nome,
+      category: i.categoria ?? "",
+      patec_number: f.patec,
+      base_quantity: i.quantidade_base,
+      unit: i.unidade,
+      product_id: i.produto_id,
+      recommended_qty: i.quantidade_recomendada,
+    }));
+    setPatecItems(items);
+    setSeasonPurchases(ctx.compras_epoca ?? {});
+    if (ctx.patec.disponivel) {
+      setPatecBlock(null);
+      setPatecValidity(
+        ctx.patec.validade
+          ? {
+              code: ctx.patec.validade.codigo,
+              patecName: ctx.patec.validade.nome,
+              seasonName: ctx.patec.validade.epoca,
+              endDate: ctx.patec.validade.fim,
+            }
+          : null,
+      );
+    } else if (ctx.patec.bloqueio) {
+      const b = ctx.patec.bloqueio;
+      setPatecValidity(null);
+      setPatecBlock({
+        reason: b.motivo as PatecBlockReason,
+        title: b.titulo,
+        message: b.mensagem,
+        hint: b.dica,
+        patecName: b.patec ?? undefined,
+        nextSeason: b.proxima_epoca ? { name: b.proxima_epoca.nome, start_date: b.proxima_epoca.inicio } : undefined,
+        lastSeason: b.ultima_epoca ? { name: b.ultima_epoca.nome, end_date: b.ultima_epoca.fim } : undefined,
       });
-      setSeasonPurchases(purchases);
-    } else {
-      setSeasonPurchases({});
     }
-    return items;
+    return ctx.patec.disponivel ? items : [];
   };
 
   const isSimBlocked = (status: string | null | undefined) =>
@@ -984,22 +835,10 @@ const Mosap3PayPOS = ({
     }
   };
 
+  // Os destinatários (gestores) são escolhidos pela API ao reportar o SIM.
   const loadManagers = async () => {
-    setManagersLoading(true);
-    try {
-      const resp = await api.post<{
-        data: Array<{ user_id: string; full_name: string; role: string }>;
-      }>("/rpc/invoke", {
-        name: "list_backoffice_managers",
-        params: { _role: null },
-      });
-      setManagers((resp.data ?? []) as any);
-    } catch (e) {
-      console.warn("loadManagers failed", e);
-      setManagers([]);
-    } finally {
-      setManagersLoading(false);
-    }
+    setManagers([]);
+    setManagersLoading(false);
   };
 
   const filteredManagers =
@@ -1016,172 +855,113 @@ const Mosap3PayPOS = ({
     if (!r) return;
     setContactingManager(true);
     try {
-      const title = `⛔ Apoio solicitado — SIM ${f.sim_status}`;
-      const body = `Operador POS sinalizou bloqueio: agricultor ${f.full_name} (${f.code})${f.phone ? ` · Tel: ${f.phone}` : ""}. Motivo: ${r.reason}`;
-      const roleArg =
-        managerRoleFilter === "__all__" ? null : managerRoleFilter;
-      const resp = await api.post<{ data: number }>("/rpc/invoke", {
-        name: "notify_users_by_role",
-        params: {
-          _title: title,
-          _body: body,
-          _role: roleArg,
-          _category: "cartoes_sim",
-          _entity_type: "farmer",
-          _entity_id: f.code,
-        },
+      // A API escolhe os destinatários (gestores de pagamentos), envia a
+      // notificação e regista a ocorrência — o POS só indica o agricultor.
+      const res = await supplierPortalApi.reportSimBlocked({ farmer_code: f.code, reason: r.reason });
+      toast.success(`${res.recipients} gestor(es) notificado(s)`, {
+        description: `Ocorrência do agricultor ${f.code} enviada via sino in-app.`,
       });
-      const count = resp.data ?? 0;
-      try {
-        await api.post("/audit-log", {
-          action: "pos_contact_manager_sim_blocked",
-          entity_type: "farmer",
-          entity_id: f.code,
-          details: {
-            sim_status: f.sim_status,
-            farmer_name: f.full_name,
-            phone: f.phone,
-            reason: r.reason,
-            role_filter: roleArg,
-            recipients: count,
-          },
-        });
-      } catch {}
-      toast.success(`${count ?? 0} gestor(es) notificado(s)`, {
-        description: `Ocorrência do agricultor ${f.code} enviada via sino in-app${roleArg ? ` (função: ${roleArg})` : ""}.`,
-      });
-    } catch (e: any) {
+    } catch (e) {
       toast.error("Não foi possível notificar os gestores", {
-        description: e?.message ?? String(e),
+        description: getErrorMessage(e),
       });
     } finally {
       setContactingManager(false);
     }
   };
 
-  const notifySimBlockedFarmer = async (
-    f: Farmer,
-    event: "identificacao_pos" | "tentativa_pagamento",
-  ) => {
-    try {
-      await api.post("/rpc/invoke", {
-        name: "notify_farmer_sim_blocked",
-        params: {
-          _farmer_code: f.code,
-          _phone: f.phone,
-          _farmer_name: f.full_name,
-          _sim_status: f.sim_status,
-          _event: event,
-          _source: "pos",
-        },
-      });
-    } catch (e) {
-      console.warn("notify_farmer_sim_blocked failed", e);
-    }
-  };
-
   const selectFarmerFromSuggestion = async (f: Farmer) => {
-    if (isSimBlocked(f.sim_status)) {
-      const r = simStatusReason(f.sim_status);
-      toast.error(`⛔ ${r?.title} — ${f.full_name} (${f.code})`, {
-        description: r?.reason,
-        duration: 8000,
-      });
-      setFarmer(f);
-      setFarmerSearch(f.code);
-      setShowSuggestions(false);
-      setFarmerSuggestions([]);
-      setCart([]);
-      setFarmerBalance(0);
-      try {
-        await api.post("/audit-log", {
-          action: "pos_sale_blocked_sim",
-          entity_type: "farmer",
-          entity_id: f.code,
-          details: {
-            sim_status: f.sim_status,
-            farmer_name: f.full_name,
-            event: "identificacao_pos",
-          },
-        });
-      } catch {}
-      notifySimBlockedFarmer(f, "identificacao_pos");
-      return;
-    }
     setFarmer(f);
     setFarmerSearch(f.code);
     setShowSuggestions(false);
     setFarmerSuggestions([]);
     setCart([]);
     setVendaActual(null);
+    setPatecItems([]);
+    setSeasonPurchases({});
+    setPatecBlock(null);
+    setPatecValidity(null);
+    setFarmerBalance(Number(f.saldo_final ?? 0));
+
+    if (isSimBlocked(f.sim_status)) {
+      const r = simStatusReason(f.sim_status);
+      toast.error(`⛔ ${r?.title} — ${f.full_name} (${f.code})`, {
+        description: r?.reason,
+        duration: 8000,
+      });
+      setFarmerBalance(0);
+      return;
+    }
+    // Outros bloqueios decididos pela API (produtor suspenso, sem telefone válido…).
+    if (f.bloqueio) {
+      toast.error(f.bloqueio, { duration: 8000 });
+      setFarmerBalance(0);
+      return;
+    }
+
     // Pagamento parcelar: um produtor só tem uma venda em aberto. Se já
     // existir, o POS mostra o plano para continuar a pagar em vez do carrinho.
-    try {
-      const aberta = await vendasApi.emAberto(f.code);
-      if (aberta.data) {
-        setVendaActual(aberta.data);
-        setPlanoOpen(true);
-        toast.info(
-          aberta.data.estado === "em_atraso"
-            ? `Venda ${aberta.data.codigo} em atraso: continue o pagamento.`
-            : `Venda ${aberta.data.codigo} em aberto: continue o pagamento.`,
-        );
-        return;
-      }
-      if (aberta.existe_noutro_fornecedor) {
+    if (f.venda_em_aberto) {
+      if (!f.venda_em_aberto.deste_fornecedor) {
         toast.error(
           "Este produtor tem uma venda em aberto noutro fornecedor. Só pode comprar depois de a concluir.",
         );
         return;
       }
-    } catch (e) {
-      console.warn("Falha ao verificar venda em aberto:", e);
+      try {
+        const aberta = await vendasApi.emAberto(f.id);
+        if (aberta.data) {
+          setVendaActual(aberta.data);
+          setPlanoOpen(true);
+          toast.info(`Venda ${aberta.data.codigo} em aberto: continue o pagamento.`);
+          return;
+        }
+      } catch (e) {
+        toast.error(getErrorMessage(e));
+        return;
+      }
     }
-    const patecLoaded = await loadPatecAndPurchases(f);
-    const balance = await fetchFarmerBalance(f.code);
-    if (balance <= 0) {
+
+    let items: PatecItemFull[] = [];
+    try {
+      items = await loadFarmerContext(f);
+    } catch (e) {
+      toast.error("Não foi possível carregar o PATEC do produtor", { description: getErrorMessage(e) });
+      return;
+    }
+    if (Number(f.saldo_final ?? 0) <= 0) {
       toast.warning("Saldo insuficiente.");
       return;
     }
-    if (!f.patec) {
-      toast.error(
-        `${f.full_name} não tem PATEC atribuído. Não é possível efectuar venda.`,
-      );
+    if (items.length === 0 && !f.patec) {
+      toast.error(`${f.full_name} não tem PATEC atribuído. Não é possível efectuar venda.`);
       return;
     }
-    const availability = await checkPatecAvailability(f.patec_code);
-    if (availability.ok === false) {
-      setPatecBlock(availability.detail);
-      toast.error(
-        `${availability.detail.title} — ${availability.detail.message}`,
-      );
-      // Mantemos o produtor seleccionado para que o aviso fique visível no UI.
-      return;
-    }
-    setPatecBlock(null);
-    setPatecValidity(availability.validity ?? null);
     if (f.sim_status === "Pré desactivado") {
       toast.warning(
         `Atenção: cartão SIM em estado "Pré desactivado". Confirme antes de finalizar.`,
       );
     }
     toast.success(`Produtor identificado: ${f.full_name}`);
-    // Prefill do carrinho é tratado pelo useEffect [farmer?.code, patecItems, products]
-    // que reage assim que PATEC + produtos estejam carregados.
+    // Prefill do carrinho é tratado pelo useEffect [farmer?.code, patecItems, products].
   };
 
   const searchFarmer = async () => {
     if (!farmerSearch.trim()) return;
     const query = farmerSearch.trim();
     setShowSuggestions(false);
-    const resp = await api.get<{ data: Farmer[] }>("/farmer", {
-      _or: `code.eq.${query},phone.eq.${query},bi.eq.${query},full_name.ilike.%${query}%`,
-      per_page: 1,
-    });
-    const data = resp.data?.[0] ?? null;
+    let found: Farmer | null = null;
+    try {
+      const rows = await vendasApi.produtores(query);
+      const exact = rows.find((r) => r.codigo.toLowerCase() === query.toLowerCase());
+      found = exact || rows[0] ? produtorParaFarmer(exact ?? rows[0]) : null;
+    } catch (e) {
+      toast.error(getErrorMessage(e));
+      return;
+    }
 
-    if (data) {
-      await selectFarmerFromSuggestion(data);
+    if (found) {
+      await selectFarmerFromSuggestion(found);
     } else {
       toast.error(
         "Produtor não encontrado. Verifique o código, BI, telefone ou nome e tente novamente.",
@@ -1193,20 +973,13 @@ const Mosap3PayPOS = ({
   };
 
   /** Quantidade recomendada de um item PATEC — definida directamente pelo Pacote Tecnológico. */
-  const computeRecommendedQty = (item: PatecItemFull): number => {
-    if (!item.base_quantity || item.base_quantity <= 0) return 0;
-    return Math.max(1, Math.round(item.base_quantity));
-  };
+  const computeRecommendedQty = (item: PatecItemFull): number => item.recommended_qty;
 
   /** Encontra o produto do fornecedor que corresponde a um item do PATEC (match por nome). */
   const findProductForPatecItem = (
     item: PatecItemFull,
   ): Product | undefined => {
-    return products.find(
-      (p) =>
-        p.patec_number === item.patec_number &&
-        p.name.trim().toLowerCase() === item.name.trim().toLowerCase(),
-    );
+    return item.product_id ? products.find((p) => p.id === item.product_id) : undefined;
   };
 
   /** Pré-popula o carrinho com todos os itens do PATEC, nas quantidades definidas. */
@@ -1299,39 +1072,15 @@ const Mosap3PayPOS = ({
     return product.max_per_farmer_per_season - purchased - inCart;
   };
 
-  const notifyNoBalance = async (
-    farmerName: string,
-    farmerCode: string,
-    balance: number,
-  ) => {
-    try {
-      await api.post("/rpc/invoke", {
-        name: "notify_all_users",
-        params: {
-          _title: "Tentativa de Compra Sem Saldo",
-          _body: `O produtor ${farmerName} (${farmerCode}) tentou comprar mas tem saldo de ${balance.toLocaleString("pt-AO")} Kz.`,
-          _category: "incentivos",
-          _entity_type: "farmer",
-          _entity_id: farmerCode,
-        },
-      });
-    } catch (e) {
-      console.warn("Failed to notify:", e);
-    }
-  };
-
   const addToCart = (product: Product) => {
     if (farmerBalance <= 0) {
       toast.error(
         "Compra bloqueada — este produtor não tem saldo de incentivo disponível.",
       );
-      if (farmer) notifyNoBalance(farmer.full_name, farmer.code, farmerBalance);
       return;
     }
     // Só produtos do PATEC do agricultor são permitidos
-    const patecItem = patecItems.find(
-      (i) => i.name.trim().toLowerCase() === product.name.trim().toLowerCase(),
-    );
+    const patecItem = patecItems.find((i) => i.product_id === product.id);
     if (!patecItem) {
       toast.error(
         `"${product.name}" não pertence ao pacote tecnológico deste produtor.`,
@@ -1479,32 +1228,18 @@ const Mosap3PayPOS = ({
     setOtpId(null);
     setOtpExpiresAt(null);
     setOtpMaskedPhone("");
-    setOtpDevCode(null);
     otpExpiryNotifiedRef.current = false;
     try {
-      const data = await api.post<{
-        success: boolean;
-        otp_id: string;
-        expires_at: string;
-        masked_phone: string;
-        dev_code?: string | null;
-        sms_sent?: boolean;
-        error?: string;
-      }>("/functions/pos-otp-send", {
-        supplier_id: selectedSupplierId,
-        farmer_code: farmer.code,
-        phone: farmer.phone,
-        amount: cartTotal,
-      });
-      if (!data?.success) {
-        toast.error(data?.error || "Falha ao enviar OTP.");
-        setOtpStatus("failed");
-        return;
-      }
+      // O servidor recalcula o total do carrinho (preços, IVA, saldo, stock,
+      // PATEC) e envia o código por SMS para o telefone do produtor.
+      const data = await vendasApi.enviarOtp(
+        farmer.id,
+        cart.map((c) => ({ product_id: c.product.id, quantity: c.quantity })),
+      );
+      setOtpAttemptsLeft(data.attempts_left);
       setOtpId(data.otp_id);
       setOtpExpiresAt(data.expires_at);
       setOtpMaskedPhone(data.masked_phone || "");
-      setOtpDevCode(data.dev_code || null);
       // Idempotência: gerar (ou reusar) chave estável por otp_id e persistir
       // em sessionStorage para resistir a recargas/duplo-clique.
       try {
@@ -1522,12 +1257,10 @@ const Mosap3PayPOS = ({
       setOtpDialogOpen(true);
       setOtpStatus("sent");
       setOtpResendCooldown(60); // 60s cooldown após envio bem-sucedido
-      if (data.dev_code) {
-        toast.info(`Modo dev: OTP do agricultor = ${data.dev_code}`, {
-          duration: 10000,
-        });
-      } else if (data.sms_sent) {
+      if (data.sms_sent) {
         toast.success(`SMS enviado para ${data.masked_phone}.`);
+      } else {
+        toast.warning("O SMS não foi enviado. O código ficou registado no servidor (modo temporário).");
       }
     } catch (e) {
       toast.error((e as Error)?.message || "Erro ao enviar OTP.");
@@ -1587,46 +1320,48 @@ const Mosap3PayPOS = ({
         /* sessionStorage indisponível */
       }
 
-      const data = await api.post<{
-        success: boolean;
-        idempotent_replay?: boolean;
-        error?: string;
-        reason?: string;
-      }>("/functions/pos-otp-verify", {
-        otp_id: otpId,
-        code: otpCode,
-        idempotency_key,
-      });
-      if (!data?.success) {
-        toast.error(data?.error || "Código inválido.");
-        if (data?.reason === "expired" || data?.reason === "locked") {
+      void idempotency_key;
+      let verified;
+      try {
+        verified = await vendasApi.verificarOtp(otpId, otpCode);
+      } catch (e) {
+        const codigo = e instanceof VendaError ? e.codigo : null;
+        toast.error((e as Error).message || "Código inválido.");
+        if (codigo === "otp_incorreto") {
+          // Ainda há tentativas: o operador pode corrigir o código.
+          vendasApi.estadoOtp(otpId).then((o) => setOtpAttemptsLeft(o.attempts_left)).catch(() => {});
+          setOtpCode("");
+          setOtpStatus("sent");
+          try {
+            sessionStorage.removeItem(`pos_otp_processing_${otpId}`);
+          } catch {
+            /* noop */
+          }
+          setOtpProcessingLocked(false);
+          return;
+        }
+        if (codigo === "otp_expirado" || codigo === "otp_bloqueado" || codigo === "otp_usado") {
           setOtpExpired(true);
           setOtpExpiresAt(null);
           setOtpStatus("expired");
-        } else {
-          setOtpStatus("failed");
+          clearOtpIdempotencyKey(otpId);
+          return;
         }
-        // Estado terminal (erro/expirado/bloqueado) → limpar idempotência para evitar reaproveitamento no próximo pagamento.
-        clearOtpIdempotencyKey(otpId);
-        return;
+        throw e;
       }
-      if (data.idempotent_replay) {
-        setOtpIdempotentReplay(true);
-        toast.info("Pagamento já validado (resposta idempotente).");
-      }
+      const verifiedOtpId = verified.otp_id;
       setOtpStatus("verified");
       setOtpDialogOpen(false);
       // Limpa chave de idempotência — o OTP foi consumido.
       clearOtpIdempotencyKey(otpId);
       setOtpId(null);
       setOtpCode("");
-      setOtpDevCode(null);
       // Em vez de criar a venda imediatamente, dispara o STK Push da carteira Money
       // para o agricultor introduzir o PIN. A venda só é gravada após confirmação.
       // Sem pagamento manual de recurso: se o telefone deixou de existir entre o
       // envio e a verificação do OTP (caso raro), a venda não avança.
       if (farmer?.phone) {
-        await initiateWalletPayment();
+        await initiateWalletPayment(verifiedOtpId);
       } else {
         toast.error(
           "Agricultor sem telefone — não é possível processar o pagamento pela carteira Money.",
@@ -1669,7 +1404,7 @@ const Mosap3PayPOS = ({
       sale_code: v.codigo,
       invoice_number: v.factura.numero ?? undefined,
       invoice_id: v.factura.id ?? undefined,
-      document_type: "FT",
+      document_type: "FR",
       created_at: v.criada_em ?? new Date().toISOString(),
       farmer_name: v.produtor.nome,
       farmer_code: v.produtor.codigo,
@@ -1693,10 +1428,16 @@ const Mosap3PayPOS = ({
         line_total: i.total,
       })),
     };
-    setInvoiceData(info);
-    const hash = await generateFiscalHash(info);
-    setInvoiceHash(hash);
-    setInvoiceQR(buildQRContent(info, hash));
+    // Documento fiscal real (FR emitida pela API, com o QR da AGT).
+    try {
+      const fr = await vendasApi.factura(v.id);
+      setInvoiceData(mergeInvoiceRecord(info, fr));
+      setInvoiceQR(fr.qr_payload ?? "");
+    } catch {
+      // A FR é emitida logo a seguir ao último pagamento; até lá mostra-se a venda.
+      setInvoiceData(info);
+      setInvoiceQR("");
+    }
     setLastSaleCode(v.codigo);
     setLastSaleId(v.id);
     setPaymentStatus("paid");
@@ -1709,7 +1450,7 @@ const Mosap3PayPOS = ({
    * (preços, totais, saldo e stock validados lá), que emite a FT a seguir.
    * O valor de cada parcela é o máximo permitido (50.000 Kz ou o que falta).
    */
-  const initiateWalletPayment = async () => {
+  const initiateWalletPayment = async (verifiedOtpId?: string) => {
     if (!farmer || !farmer.phone) return;
     setWalletConversationId(null);
     setWalletError(null);
@@ -1721,13 +1462,16 @@ const Mosap3PayPOS = ({
     try {
       let venda = vendaActual;
       if (!venda) {
+        const otp = verifiedOtpId ?? otpId;
+        if (!otp) throw new Error("Confirme primeiro o código enviado ao produtor.");
+        // A venda é criada no servidor (totais, saldo, stock e PATEC validados
+        // lá) e o stock fica reservado até estar paga.
         venda = await vendasApi.criar({
-          supplier_id: selectedSupplierId,
-          farmer_code: farmer.code,
+          farmer_id: farmer.id,
           items: cart.map((c) => ({ product_id: c.product.id, quantity: c.quantity })),
-          shift_id: shiftContext?.shift_id ?? null,
-          seller_name: shiftContext?.seller_name ?? null,
+          otp_id: otp,
         });
+        loadProducts();
         setVendaActual(venda);
         setLastSaleCode(venda.codigo);
         setLastSaleId(venda.id);
@@ -1740,7 +1484,7 @@ const Mosap3PayPOS = ({
       setVendaActual(r.venda);
       setWalletValor(r.pagamento.valor);
 
-      if (r.pagamento.estado === "falhado") {
+      if (r.pagamento.estado === "falhado" || r.pagamento.estado === "expirado") {
         setWalletError(r.pagamento.mensagem || "Pedido recusado pela Unitel Money.");
         setWalletStatus("failed");
         return;
@@ -1760,7 +1504,11 @@ const Mosap3PayPOS = ({
       setWalletError(msg);
       setWalletStatus("failed");
       toast.error(msg);
-      if (e instanceof VendaError && e.codigo === "limite_diario" && vendaActual) {
+      if (
+        e instanceof VendaError &&
+        ["limite_diario", "limite_valor_diario", "pedido_em_curso"].includes(e.codigo ?? "") &&
+        vendaActual
+      ) {
         setWalletDialogOpen(false);
         setPlanoOpen(true);
       }
@@ -1774,6 +1522,7 @@ const Mosap3PayPOS = ({
       try {
         await vendasApi.cancelar(v.id, "Desistência no POS antes do 1.º pagamento");
         setVendaActual(null);
+        loadProducts();
       } catch (e) {
         console.warn("Falha ao cancelar venda sem pagamentos:", e);
       }
@@ -1807,7 +1556,7 @@ const Mosap3PayPOS = ({
           }
           return;
         }
-        if (r.pagamento.estado === "falhado") {
+        if (r.pagamento.estado === "falhado" || r.pagamento.estado === "expirado") {
           walletAbortRef.current.aborted = true;
           setWalletStatus("failed");
           setWalletError(r.pagamento.mensagem || "Pagamento recusado pelo agricultor.");
@@ -2988,16 +2737,6 @@ const Mosap3PayPOS = ({
                 </strong>
                 .
               </p>
-              {otpDevCode && (
-                <Alert>
-                  <AlertTitle className="text-xs">
-                    Modo de desenvolvimento
-                  </AlertTitle>
-                  <AlertDescription className="text-xs font-mono">
-                    Código: <strong>{otpDevCode}</strong>
-                  </AlertDescription>
-                </Alert>
-              )}
               {otpExpired && (
                 <Alert variant="destructive">
                   <AlertTitle className="text-sm">
@@ -3971,16 +3710,6 @@ const Mosap3PayPOS = ({
                 <AlertDescription className="text-xs">
                   Este pagamento foi confirmado anteriormente. A resposta está a
                   ser recuperada automaticamente para evitar duplicação.
-                </AlertDescription>
-              </Alert>
-            )}
-            {otpDevCode && (
-              <Alert>
-                <AlertTitle className="text-xs">
-                  Modo de desenvolvimento
-                </AlertTitle>
-                <AlertDescription className="text-xs font-mono">
-                  Código: <strong>{otpDevCode}</strong>
                 </AlertDescription>
               </Alert>
             )}

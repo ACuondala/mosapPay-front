@@ -105,17 +105,24 @@ interface DataEnvelope<T> {
   data: T;
 }
 
+/** Separador do login: o backoffice não aceita contas de fornecedor/vendedor, e vice-versa. */
+export type LoginArea = "backoffice" | "fornecedor";
+
 interface MessageResponse {
   message: string;
 }
 
 export const authApi = {
-  /** Autentica e guarda o token da sessão. */
-  async login(email: string, password: string): Promise<ApiUser> {
+  /**
+   * Autentica e guarda o token da sessão. Com `area`, a API só aceita contas
+   * desse separador (backoffice ou fornecedor/vendedor) e recusa as outras.
+   */
+  async login(email: string, password: string, area?: LoginArea): Promise<ApiUser> {
     const res = await api.post<DataEnvelope<LoginResponse>>("/auth/login", {
       email,
       password,
       device_name: deviceName(),
+      ...(area ? { area } : {}),
     });
     setToken(res.data.access_token);
     setStoredUser(res.data.user);

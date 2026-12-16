@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { AlertTriangle, Search, Download, Loader2, Filter, Eye, ExternalLink, History, RefreshCw } from "lucide-react";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { getErrorMessage } from "@/integrations/api/client";
+import { auditApi, fetchAllAuditPages, type ApiAuditLog, type AuditLogParams } from "@/integrations/api/audit";
+import { SIM_STATUSES } from "@/integrations/api/simCards";
+import { useDebouncedValue } from "@/hooks/useServerTable";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -19,152 +23,75 @@ import { format } from "date-fns";
 import { pt } from "date-fns/locale";
 import { CalendarIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { SIM_STATUSES } from "@/lib/reconciliation";
+import { toast } from "sonner";
 
-type AuditRow = {
-  id: string;
-  action: string;
-  entity_id: string | null;
-  entity_type: string;
-  user_id: string | null;
-  user_name: string | null;
-  details: any;
-  created_at: string;
+/** Os campos que o POS grava em `details` de cada ocorrência. */
+type OccurrenceDetails = {
+  farmer_id?: string;
+  farmer_name?: string;
+  phone?: string | null;
+  sim_status?: string;
+  reason?: string | null;
+  context?: string | null;
+  recipients?: number;
 };
+type AuditRow = Omit<ApiAuditLog, "details"> & { details: OccurrenceDetails | null };
 
 const PAGE_SIZE = 25;
-const ACTION = "pos_contact_manager_sim_blocked";
 const HISTORY_LIMIT = 50;
-
-const fetchOccurrences = () =>
-  fetchAllApiPages<AuditRow>("/audit-log", {
-    action: ACTION,
-    order_by: "created_at",
-    order_dir: "desc",
-  });
+const POLL_MS = 2 * 60 * 1000;
 
 const Mosap3PayOcorrencias = () => {
-  const [allRows, setAllRows] = useState<AuditRow[]>([]);
-  const allRowsRef = useRef<AuditRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<Error | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [dateFrom, setDateFrom] = useState<Date | undefined>();
   const [dateTo, setDateTo] = useState<Date | undefined>();
   const [page, setPage] = useState(1);
-
-  // Detail dialog state
   const [selected, setSelected] = useState<AuditRow | null>(null);
+  const debSearch = useDebouncedValue(search.trim(), 350);
 
-  // Auto-refresh state
-  const [pendingRows, setPendingRows] = useState<AuditRow[] | null>(null);
-  const [pendingNew, setPendingNew] = useState(0);
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  // Filtros e paginação na API.
+  const params: AuditLogParams = {
+    search: debSearch || undefined,
+    sim_status: statusFilter === "all" ? undefined : statusFilter,
+    from: dateFrom ? format(dateFrom, "yyyy-MM-dd") : undefined,
+    to: dateTo ? format(dateTo, "yyyy-MM-dd") : undefined,
+  };
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+  useEffect(() => setPage(1), [debSearch, statusFilter, dateFrom, dateTo]);
+
+  // Atualiza sozinho a cada 2 minutos, sem tirar o utilizador da página.
+  const query = useQuery({
+    queryKey: ["sim-occurrences", params, page],
+    queryFn: () => auditApi.simOccurrences({ ...params, page, per_page: PAGE_SIZE }),
+    placeholderData: keepPreviousData,
+    refetchInterval: POLL_MS,
+  });
+
+  const historyQuery = useQuery({
+    queryKey: ["sim-occurrences-history", selected?.entity_id],
+    queryFn: () => auditApi.simOccurrences({ search: selected!.entity_id!, per_page: HISTORY_LIMIT }),
+    enabled: !!selected?.entity_id,
+  });
+
+  const rows = (query.data?.data ?? []) as AuditRow[];
+  const total = query.data?.meta.total ?? 0;
+  const totalPages = query.data?.meta.last_page ?? 1;
+  const loading = query.isLoading;
+  const fetching = query.isFetching;
+  const loadError = query.error ? new Error(getErrorMessage(query.error)) : null;
+  const lastUpdated = query.dataUpdatedAt ? new Date(query.dataUpdatedAt) : null;
+  const history = ((historyQuery.data?.data ?? []) as AuditRow[]).filter((h) => h.entity_id === selected?.entity_id);
+  const reload = () => query.refetch();
+
+  const exportCsv = async () => {
+    let filteredRows: AuditRow[];
     try {
-      const data = await fetchOccurrences();
-      setAllRows(data);
-      allRowsRef.current = data;
-      setLastUpdated(new Date());
-      setPendingRows(null);
-      setPendingNew(0);
+      filteredRows = (await fetchAllAuditPages(auditApi.simOccurrences, params)) as AuditRow[];
     } catch (e) {
-      console.error("[Ocorrencias] load error", e);
-      setLoadError(e instanceof Error ? e : new Error("Erro ao carregar ocorrências"));
-    } finally {
-      setLoading(false);
+      toast.error(getErrorMessage(e));
+      return;
     }
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const reload = useCallback(() => {
-    if (pendingRows) {
-      setAllRows(pendingRows);
-      allRowsRef.current = pendingRows;
-      setLastUpdated(new Date());
-      setPendingRows(null);
-      setPendingNew(0);
-    } else {
-      load();
-    }
-  }, [pendingRows, load]);
-
-  // Poll every 2 minutes for new occurrences without disrupting the current view.
-  useEffect(() => {
-    const id = setInterval(async () => {
-      try {
-        const data = await fetchOccurrences();
-        const knownIds = new Set(allRowsRef.current.map((r) => r.id));
-        const newCount = data.filter((r) => !knownIds.has(r.id)).length;
-        if (newCount > 0) {
-          setPendingRows(data);
-          setPendingNew(newCount);
-        }
-      } catch (e) {
-        console.error("[Ocorrencias] poll error", e);
-      }
-    }, 2 * 60 * 1000);
-    return () => clearInterval(id);
-  }, []);
-
-  // Auto-merge new occurrences silently when on page 1 with no active filters.
-  useEffect(() => {
-    if (pendingNew === 0) return;
-    const noFilters = !search && statusFilter === "all" && !dateFrom && !dateTo;
-    if (page === 1 && noFilters) {
-      const t = setTimeout(() => reload(), 1500);
-      return () => clearTimeout(t);
-    }
-  }, [pendingNew, page, search, statusFilter, dateFrom, dateTo, reload]);
-
-  // Reset to first page when filters change
-  useEffect(() => setPage(1), [search, statusFilter, dateFrom, dateTo]);
-
-  const filteredRows = useMemo(() => {
-    const s = search.trim().toLowerCase();
-    return allRows.filter((r) => {
-      if (s) {
-        const haystack = [r.entity_id, r.user_name, r.details?.farmer_name, r.details?.phone]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (!haystack.includes(s)) return false;
-      }
-      if (statusFilter !== "all" && r.details?.sim_status !== statusFilter) return false;
-      if (dateFrom) {
-        const from = new Date(dateFrom);
-        from.setHours(0, 0, 0, 0);
-        if (new Date(r.created_at) < from) return false;
-      }
-      if (dateTo) {
-        const to = new Date(dateTo);
-        to.setHours(23, 59, 59, 999);
-        if (new Date(r.created_at) > to) return false;
-      }
-      return true;
-    });
-  }, [allRows, search, statusFilter, dateFrom, dateTo]);
-
-  const total = filteredRows.length;
-  const totalPages = useMemo(() => Math.max(1, Math.ceil(total / PAGE_SIZE)), [total]);
-  const rows = useMemo(
-    () => filteredRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [filteredRows, page]
-  );
-
-  const history = useMemo(() => {
-    if (!selected?.entity_id) return [];
-    return allRows.filter((r) => r.entity_id === selected.entity_id).slice(0, HISTORY_LIMIT);
-  }, [allRows, selected?.entity_id]);
-
-  const exportCsv = () => {
     const headers = ["Data", "Código", "Produtor", "Telefone", "Estado SIM", "Motivo", "Operador POS", "Destinatários"];
     const lines = filteredRows.map((r) =>
       [
@@ -181,7 +108,7 @@ const Mosap3PayOcorrencias = () => {
         .join(";")
     );
     const csv = [headers.join(";"), ...lines].join("\n");
-    const blob = new Blob([`﻿${csv}`], { type: "text/csv;charset=utf-8;" });
+    const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -215,8 +142,8 @@ const Mosap3PayOcorrencias = () => {
               Atualizado {format(lastUpdated, "HH:mm:ss")}
             </span>
           )}
-          <Button onClick={reload} variant="outline" size="sm" disabled={loading}>
-            <RefreshCw className={cn("h-4 w-4 mr-2", loading && "animate-spin")} /> Atualizar
+          <Button onClick={reload} variant="outline" size="sm" disabled={fetching}>
+            <RefreshCw className={cn("h-4 w-4 mr-2", fetching && "animate-spin")} /> Atualizar
           </Button>
           <Button onClick={exportCsv} variant="outline" size="sm" disabled={!total}>
             <Download className="h-4 w-4 mr-2" />
@@ -224,20 +151,6 @@ const Mosap3PayOcorrencias = () => {
           </Button>
         </div>
       </div>
-
-      {pendingNew > 0 && (
-        <div className="rounded-md border border-warning/40 bg-warning/10 px-4 py-2 flex items-center justify-between gap-3">
-          <div className="text-sm flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-warning" />
-            <span>
-              {pendingNew} nova{pendingNew > 1 ? "s" : ""} ocorrência{pendingNew > 1 ? "s" : ""} disponíve{pendingNew > 1 ? "is" : "l"}.
-            </span>
-          </div>
-          <Button size="sm" onClick={reload}>
-            <RefreshCw className="h-4 w-4 mr-2" /> Ver agora
-          </Button>
-        </div>
-      )}
 
       <Card>
         <CardHeader>
@@ -298,7 +211,7 @@ const Mosap3PayOcorrencias = () => {
       <Card>
         <CardContent className="p-0">
           {loadError ? (
-            <ErrorState error={loadError} onRetry={load} className="p-12" />
+            <ErrorState error={loadError} onRetry={reload} className="p-12" />
           ) : loading ? (
             <div className="p-12 flex items-center justify-center text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin mr-2" /> A carregar ocorrências…
@@ -360,6 +273,7 @@ const Mosap3PayOcorrencias = () => {
                     <div className="font-medium">{r.details?.farmer_name || "—"}</div>
                     <div className="text-xs text-muted-foreground">{r.details?.phone || "—"}</div>
                     <div className="text-xs">{r.details?.reason || "—"}</div>
+                    {r.details?.context && <div className="text-xs text-muted-foreground">{r.details.context}</div>}
                     <div className="flex items-center justify-between text-xs text-muted-foreground pt-1">
                       <span>{format(new Date(r.created_at), "dd/MM/yyyy HH:mm")}</span>
                       <span>POS: {r.user_name || "—"}</span>
@@ -425,6 +339,7 @@ const Mosap3PayOcorrencias = () => {
                 <div>
                   <div className="text-xs text-muted-foreground">Operador POS</div>
                   <div>{selected.user_name || "—"}</div>
+                  {selected.details?.context && <div className="text-xs text-muted-foreground">{selected.details.context}</div>}
                 </div>
                 <div>
                   <div className="text-xs text-muted-foreground">Destinatários</div>
@@ -469,9 +384,9 @@ const Mosap3PayOcorrencias = () => {
 
           <DialogFooter className="gap-2 sm:gap-2">
             <Button variant="outline" onClick={() => setSelected(null)}>Fechar</Button>
-            {selected?.entity_id && (
+            {selected?.details?.farmer_id && (
               <Button asChild>
-                <Link to={`/agricultores/${selected.entity_id}`} onClick={() => setSelected(null)}>
+                <Link to={`/agricultores/${selected.details.farmer_id}`} onClick={() => setSelected(null)}>
                   <ExternalLink className="h-4 w-4 mr-2" /> Abrir ficha do produtor
                 </Link>
               </Button>

@@ -1,49 +1,31 @@
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet";
-import { api } from "@/integrations/api/client";
+import { getErrorMessage } from "@/integrations/api/client";
+import { simCardsApi } from "@/integrations/api/simCards";
 import { SimStatusBadge } from "./SimStatusBadge";
 import { Loader2 } from "lucide-react";
 
-type Entry = {
-  id: string;
-  old_status: string | null;
-  new_status: string;
-  source: string;
-  notes: string | null;
-  changed_by_name: string | null;
-  created_at: string;
-};
+const SOURCE_LABELS: Record<string, string> = { manual: "Edição manual" };
 
 export function SimStatusHistoryDrawer({
+  farmerId,
   farmerCode,
   farmerName,
   open,
   onOpenChange,
 }: {
-  farmerCode: string | null;
+  farmerId: string | null;
+  farmerCode?: string;
   farmerName?: string;
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
-  const [rows, setRows] = useState<Entry[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!open || !farmerCode) return;
-    setLoading(true);
-    api
-      .get<{ data: Entry[] }>("/sim-status-history", {
-        farmer_code: farmerCode,
-        order_by: "created_at",
-        order_dir: "desc",
-        per_page: 100,
-      })
-      .then((res) => {
-        setRows(res.data || []);
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
-  }, [open, farmerCode]);
+  const query = useQuery({
+    queryKey: ["sim-status-history", farmerId],
+    queryFn: () => simCardsApi.history(farmerId!),
+    enabled: open && !!farmerId,
+  });
+  const rows = query.data ?? [];
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -53,8 +35,9 @@ export function SimStatusHistoryDrawer({
           <SheetDescription>{farmerName} · {farmerCode}</SheetDescription>
         </SheetHeader>
         <div className="mt-4 space-y-3">
-          {loading && <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin" /></div>}
-          {!loading && rows.length === 0 && (
+          {query.isLoading && <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin" /></div>}
+          {query.error && <p className="text-sm text-destructive text-center py-6">{getErrorMessage(query.error)}</p>}
+          {!query.isLoading && !query.error && rows.length === 0 && (
             <p className="text-sm text-muted-foreground text-center py-6">Sem alterações registadas.</p>
           )}
           {rows.map((r) => (
@@ -68,7 +51,7 @@ export function SimStatusHistoryDrawer({
                 </span>
               </div>
               <div className="text-xs text-muted-foreground">
-                Fonte: <span className="font-medium">{r.source}</span>
+                Fonte: <span className="font-medium">{SOURCE_LABELS[r.source] ?? r.source}</span>
                 {r.changed_by_name && <> · por {r.changed_by_name}</>}
               </div>
               {r.notes && <p className="text-xs italic">{r.notes}</p>}

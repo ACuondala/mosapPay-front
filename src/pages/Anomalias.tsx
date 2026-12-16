@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle, Copy, MinusCircle, Coins, Phone, IdCard, ExternalLink,
-  CheckCircle2, RefreshCw, Filter, Search, ChevronLeft, ChevronRight, Loader2,
+  CheckCircle2, RefreshCw, Filter, Search, ChevronLeft, ChevronRight, Loader2, type LucideIcon,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -22,7 +22,7 @@ import { useAnomalies, ANOMALY_LABELS, type AnomalyType, type Anomaly } from "@/
 import { MarkFalsePositiveDialog } from "@/components/anomalies/MarkFalsePositiveDialog";
 import { useDebouncedValue } from "@/hooks/useServerTable";
 
-const TYPE_ICONS: Record<AnomalyType, any> = {
+const TYPE_ICONS: Record<AnomalyType, LucideIcon> = {
   duplicado: Copy,
   saldo_negativo: MinusCircle,
   valor_fora_escalao: Coins,
@@ -39,14 +39,17 @@ const SEVERITY_BADGE: Record<string, string> = {
 const formatKz = (n: number) =>
   new Intl.NumberFormat("pt-AO", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n) + " Kz";
 
-function describeDetails(a: Anomaly): string {
+const formatTiers = (tiers: number[]) =>
+  tiers.map((t) => new Intl.NumberFormat("pt-AO").format(t)).join(" / ");
+
+function describeDetails(a: Anomaly, tiers: number[]): string {
   switch (a.anomaly_type) {
     case "duplicado":
-      return `${a.details.group_size} produtores com nome similar (${a.related_codes.join(", ")})`;
+      return `${a.details.group_size} produtores com o mesmo nome no município (${a.related_codes.join(", ")})${a.details.same_birth_date ? " • mesma data de nascimento" : ""}`;
     case "saldo_negativo":
       return `Recebeu ${formatKz(a.details.recebido ?? 0)} • Gastou ${formatKz(a.details.gasto ?? 0)} • Saldo ${formatKz(a.details.saldo ?? 0)}`;
     case "valor_fora_escalao":
-      return `Recebeu ${formatKz(a.details.recebido ?? 0)} (escalões esperados: 200.000 / 301.760 / 915.840)`;
+      return `Recebeu ${formatKz(a.details.recebido ?? 0)} (escalões esperados: ${formatTiers(tiers)})`;
     case "telefone_partilhado":
       return `Telefone ${a.details.phone} partilhado por ${a.details.group_size} produtores (${a.related_codes.join(", ")})`;
     case "bi_partilhado":
@@ -67,10 +70,10 @@ export default function Anomalias() {
   const debSearch = useDebouncedValue(search, 350);
   useEffect(() => { setPage(1); }, [includeResolved, typeFilter, provinceFilter, debSearch]);
 
-  const { data: filtered, total, counts: countsRaw, provinces, scope, loading, error, refresh } = useAnomalies({
+  const { data: filtered, total, counts: countsRaw, provinces, tiers, loading, fetching, error, refresh } = useAnomalies({
     includeResolved,
     type: typeFilter,
-    province: provinceFilter,
+    provinceId: provinceFilter,
     search: debSearch,
     page,
     perPage: PAGE_SIZE,
@@ -89,12 +92,7 @@ export default function Anomalias() {
             Anomalias
           </h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Casos suspeitos detectados automaticamente nos dados de produtores.
-            {scope && scope.scope !== "global" && (
-              <span className="ml-2 text-xs">
-                ({scope.scope === "province" ? "Províncias" : "ECAs"}: {scope.filterLabel})
-              </span>
-            )}
+            Casos suspeitos detectados automaticamente nos dados dos produtores que pode ver.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -102,8 +100,8 @@ export default function Anomalias() {
             <Switch id="resolved" checked={includeResolved} onCheckedChange={setIncludeResolved} />
             <Label htmlFor="resolved" className="cursor-pointer">Incluir resolvidos</Label>
           </div>
-          <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
-            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <Button variant="outline" size="sm" onClick={refresh} disabled={fetching}>
+            <RefreshCw className={`h-4 w-4 ${fetching ? "animate-spin" : ""}`} />
             <span className="ml-2 hidden sm:inline">Atualizar</span>
           </Button>
         </div>
@@ -145,10 +143,10 @@ export default function Anomalias() {
         <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div className="relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder="Pesquisar por nome ou código..." className="pl-9"
+            <Input placeholder="Pesquisar por nome, código, telefone ou BI..." className="pl-9"
                    value={search} onChange={(e) => setSearch(e.target.value)} />
           </div>
-          <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as any)}>
+          <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as "all" | AnomalyType)}>
             <SelectTrigger><SelectValue placeholder="Tipo" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">Todos os tipos</SelectItem>
@@ -162,7 +160,7 @@ export default function Anomalias() {
             <SelectContent>
               <SelectItem value="all">Todas as províncias</SelectItem>
               {provinces.map((p) => (
-                <SelectItem key={p} value={p}>{p}</SelectItem>
+                <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
               ))}
             </SelectContent>
           </Select>
@@ -230,7 +228,7 @@ export default function Anomalias() {
                             </div>
                           </TableCell>
                           <TableCell className="max-w-md">
-                            <div className="text-xs text-muted-foreground">{describeDetails(a)}</div>
+                            <div className="text-xs text-muted-foreground">{describeDetails(a, tiers)}</div>
                             {a.resolved && a.resolved_notes && (
                               <div className="text-[11px] mt-1 text-success">
                                 ✓ Resolvido: {a.resolved_notes}
@@ -288,7 +286,7 @@ export default function Anomalias() {
                           {a.farmer_code} • {a.province ?? "—"}{a.municipality ? ` / ${a.municipality}` : ""}
                         </div>
                       </div>
-                      <div className="text-xs text-muted-foreground">{describeDetails(a)}</div>
+                      <div className="text-xs text-muted-foreground">{describeDetails(a, tiers)}</div>
                       {a.resolved && a.resolved_notes && (
                         <div className="text-[11px] text-success">✓ {a.resolved_notes}</div>
                       )}
@@ -314,7 +312,7 @@ export default function Anomalias() {
             <div className="flex items-center justify-between px-4 py-3 border-t">
               <p className="text-xs text-muted-foreground">
                 Página {page}/{totalPages}
-                {loading && <Loader2 className="h-3 w-3 animate-spin inline ml-2" />}
+                {fetching && <Loader2 className="h-3 w-3 animate-spin inline ml-2" />}
               </p>
               <div className="flex gap-1">
                 <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}><ChevronLeft className="h-4 w-4" /></Button>

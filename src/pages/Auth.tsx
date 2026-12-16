@@ -68,7 +68,7 @@ const Auth = () => {
     e.preventDefault();
     setLoading(true);
     try {
-      const user = await authApi.login(email, password);
+      const user = await authApi.login(email, password, profile);
       setSession(user);
       navigate(homePathFor(user), { replace: true });
     } catch (err) {
@@ -251,7 +251,7 @@ const Auth = () => {
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label htmlFor="password">Password *</Label>
+                    <Label htmlFor="password">{isSupplier ? "Password ou PIN *" : "Password *"}</Label>
                     <div className="relative">
                       <Lock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                       <Input
@@ -265,7 +265,10 @@ const Auth = () => {
                         required
                       />
                     </div>
-                    <div className="flex justify-end">
+                    <div className="flex items-start justify-between gap-2">
+                      {isSupplier ? (
+                        <p className="text-xs text-muted-foreground">Vendedor: use o PIN do POS que a empresa lhe deu.</p>
+                      ) : <span />}
                       <ForgotPasswordDialog />
                     </div>
                   </div>

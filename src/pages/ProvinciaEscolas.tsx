@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { motion } from "framer-motion";
-import { ArrowLeft, MapPin, Users, User, Search, ChevronRight, School } from "lucide-react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { ArrowLeft, MapPin, Users, User, Search, ChevronRight, School, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -25,11 +26,26 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
-import { useProvincesData } from "@/hooks/useProvincesData";
-import { useFinancialSummary } from "@/hooks/useFinancialSummary";
 import { FinancialSummaryCards } from "@/components/FinancialSummaryCards";
+import { useDebouncedValue } from "@/hooks/useServerTable";
+import { ApiError, getErrorMessage } from "@/integrations/api/client";
+import {
+  ECAS_KEY,
+  ECA_STATUS_LABELS,
+  ecasApi,
+  type ApiEca,
+  type EcaFilters,
+  type EcaStatus,
+} from "@/integrations/api/ecas";
 
-const SchoolCard = ({ school, index }: { school: any; index: number }) => (
+const PAGE_SIZE = 48;
+const fmt = (n: number) => n.toLocaleString("pt-AO");
+
+/** Sem permissão, sessão ou registo: repetir o pedido não muda a resposta. */
+const retryUnlessFinal = (count: number, err: unknown) =>
+  !(err instanceof ApiError && [401, 403, 404].includes(err.status)) && count < 2;
+
+const SchoolCard = ({ school, index }: { school: ApiEca; index: number }) => (
   <motion.div
     initial={{ opacity: 0, y: 12 }}
     animate={{ opacity: 1, y: 0 }}
@@ -44,22 +60,24 @@ const SchoolCard = ({ school, index }: { school: any; index: number }) => (
             </h3>
             <div className="flex items-center gap-1 text-muted-foreground text-xs mt-1">
               <MapPin className="h-3 w-3" />
-              <span className="truncate">{school.village || "—"}</span>
+              <span className="truncate">
+                {[school.village, school.municipality?.name].filter(Boolean).join(" · ") || "Aldeia não registada"}
+              </span>
             </div>
           </div>
-          <Badge variant={school.status === "Ativa" ? "default" : "secondary"} className="text-xs shrink-0">
-            {school.status}
+          <Badge variant={school.status === "active" ? "default" : "secondary"} className="text-xs shrink-0">
+            {ECA_STATUS_LABELS[school.status] ?? school.status}
           </Badge>
         </div>
         <div className="flex items-center gap-4 pt-3 border-t border-border">
           <div className="flex items-center gap-1.5 text-sm">
             <Users className="h-4 w-4 text-primary" />
-            <span className="font-semibold">{Number(school.total_farmers) || 0}</span>
+            <span className="font-semibold">{fmt(school.total_farmers ?? 0)}</span>
             <span className="text-muted-foreground text-xs">produtores</span>
           </div>
           <div className="flex items-center gap-1.5 text-sm min-w-0 flex-1">
             <User className="h-4 w-4 text-muted-foreground shrink-0" />
-            <span className="text-muted-foreground text-xs truncate">{school.technician || "—"}</span>
+            <span className="text-muted-foreground text-xs truncate">{school.technician || "Sem técnico"}</span>
           </div>
           <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0 transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
         </div>
@@ -68,76 +86,144 @@ const SchoolCard = ({ school, index }: { school: any; index: number }) => (
   </motion.div>
 );
 
+/** Escolas paginadas na API (filtros e pesquisa feitos lá), com "Carregar mais". */
+function useEcaPages(filters: Omit<EcaFilters, "page" | "per_page">, enabled = true) {
+  return useInfiniteQuery({
+    queryKey: [...ECAS_KEY, "list", filters],
+    queryFn: ({ pageParam }) => ecasApi.list({ ...filters, per_page: PAGE_SIZE, page: pageParam }),
+    initialPageParam: 1,
+    getNextPageParam: (last) => (last.meta.current_page < last.meta.last_page ? last.meta.current_page + 1 : undefined),
+    enabled,
+    retry: retryUnlessFinal,
+  });
+}
+
+/** Grelha de escolas com os estados de carregamento, erro e "Carregar mais". */
+function SchoolGrid({
+  query,
+  emptyTitle,
+  emptyDescription,
+}: {
+  query: ReturnType<typeof useEcaPages>;
+  emptyTitle: string;
+  emptyDescription: string;
+}) {
+  const { data, isLoading, error, refetch, fetchNextPage, hasNextPage, isFetchingNextPage } = query;
+  const schools = data?.pages.flatMap((p) => p.data) ?? [];
+  const total = data?.pages[0]?.meta.total ?? 0;
+
+  if (isLoading) {
+    return (
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pt-2">
+        {Array.from({ length: 3 }).map((_, i) => (
+          <Skeleton key={i} className="h-[118px] rounded-lg" />
+        ))}
+      </div>
+    );
+  }
+
+  if (error && schools.length === 0) {
+    return (
+      <ErrorState
+        title="Não foi possível carregar as escolas"
+        description={getErrorMessage(error)}
+        error={error instanceof Error ? error : null}
+        onRetry={() => refetch()}
+        className="py-8"
+      />
+    );
+  }
+
+  if (schools.length === 0) {
+    return <EmptyState icon={Search} title={emptyTitle} description={emptyDescription} />;
+  }
+
+  return (
+    <div className="space-y-3 pt-2">
+      <p className="text-xs text-muted-foreground">
+        A mostrar {fmt(schools.length)} de {fmt(total)} escolas.
+      </p>
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {schools.map((school, i) => (
+          <SchoolCard key={school.id} school={school} index={i % PAGE_SIZE} />
+        ))}
+      </div>
+      {error && <p className="text-sm text-destructive">{getErrorMessage(error)}</p>}
+      {hasNextPage && (
+        <div className="flex justify-center">
+          <Button variant="outline" size="sm" onClick={() => fetchNextPage()} disabled={isFetchingNextPage} className="gap-2">
+            {isFetchingNextPage && <Loader2 className="h-4 w-4 animate-spin" />}
+            Carregar mais escolas
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Escolas de um município: só pedidas quando o acordeão abre. */
+const MunicipalitySchools = ({ municipalityId }: { municipalityId: string }) => (
+  <SchoolGrid
+    query={useEcaPages({ municipality_id: municipalityId })}
+    emptyTitle="Sem escolas neste município"
+    emptyDescription="Não há escolas de campo que possa ver neste município."
+  />
+);
+
 const ProvinciaEscolas = () => {
-  const { slug } = useParams();
-  const { provinces, schools, loading, error, refetch, getMunicipalitiesByProvince, getSchoolsByProvince } = useProvincesData();
+  const { slug = "" } = useParams();
   const [searchTerm, setSearchTerm] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | EcaStatus>("all");
+  const search = useDebouncedValue(searchTerm.trim(), 350);
 
   // ⚠️ Todos os hooks têm de ser chamados antes de qualquer early return,
   // caso contrário o React lança o erro #310 ("Rendered more hooks than during the previous render").
-  const province = useMemo(
-    () => provinces.find((p) => p.slug === slug) || null,
-    [provinces, slug]
+  const { data: overview, isLoading: loading, error, refetch, isFetching } = useQuery({
+    queryKey: [...ECAS_KEY, "province", slug],
+    queryFn: () => ecasApi.province(slug),
+    enabled: !!slug,
+    retry: retryUnlessFinal,
+  });
+
+  const province = overview?.province ?? null;
+  const totals = overview?.totals;
+  const municipalitiesWith = useMemo(() => overview?.municipalities.filter((m) => m.ecas > 0) ?? [], [overview]);
+  const municipalitiesWithout = useMemo(() => overview?.municipalities.filter((m) => m.ecas === 0) ?? [], [overview]);
+  const hasSchools = (totals?.ecas ?? 0) > 0;
+
+  const allSchools = useEcaPages(
+    { province_id: province?.id, search: search || undefined, status: statusFilter === "all" ? undefined : statusFilter },
+    !!province && hasSchools,
   );
 
-  const provSchools = useMemo(
-    () => (province ? getSchoolsByProvince(province.id) : []),
-    [province, getSchoolsByProvince]
+  // Outras províncias com escolas, sugeridas quando esta não tem nenhuma.
+  const { data: summary } = useQuery({
+    queryKey: [...ECAS_KEY, "summary"],
+    queryFn: ecasApi.summary,
+    enabled: !!overview && !hasSchools,
+    retry: false,
+  });
+  const suggestedProvinces = useMemo(
+    () =>
+      (summary?.provinces ?? [])
+        .filter((p) => p.id !== province?.id && p.ecas > 0 && p.slug)
+        .sort((a, b) => b.ecas - a.ecas)
+        .slice(0, 6),
+    [summary, province],
   );
 
-  const provMunicipalities = useMemo(
-    () => (province ? getMunicipalitiesByProvince(province.id) : []),
-    [province, getMunicipalitiesByProvince]
-  );
-
-  const sortedMunicipalities = useMemo(() => {
-    const byMun: Record<string, { name: string; schools: typeof provSchools }> = {};
-    provSchools.forEach((s) => {
-      const mun = provMunicipalities.find((m) => m.id === s.municipality_id);
-      const munName = mun?.name || "Desconhecido";
-      if (!byMun[s.municipality_id]) {
-        byMun[s.municipality_id] = { name: munName, schools: [] };
+  const financial = overview?.finance
+    ? {
+        recebido: overview.finance.received,
+        gasto: overview.finance.spent,
+        saldo: overview.finance.balance,
+        beneficiarios: overview.finance.beneficiaries,
+        totalFarmers: overview.finance.farmers,
+        utilizationPct: overview.finance.utilization_pct,
       }
-      byMun[s.municipality_id].schools.push(s);
-    });
-    return Object.entries(byMun).sort((a, b) => a[1].name.localeCompare(b[1].name));
-  }, [provSchools, provMunicipalities]);
+    : null;
 
-  const municipalitiesWithout = useMemo(() => {
-    const idsWith = new Set(sortedMunicipalities.map(([id]) => id));
-    return provMunicipalities.filter((m) => !idsWith.has(m.id));
-  }, [provMunicipalities, sortedMunicipalities]);
-
-  const filteredSchools = useMemo(() => {
-    const term = searchTerm.trim().toLowerCase();
-    return provSchools.filter((s) => {
-      if (statusFilter !== "all" && s.status !== statusFilter) return false;
-      if (!term) return true;
-      return (
-        s.name.toLowerCase().includes(term) ||
-        (s.village || "").toLowerCase().includes(term) ||
-        (s.technician || "").toLowerCase().includes(term)
-      );
-    });
-  }, [provSchools, searchTerm, statusFilter]);
-
-  const defaultOpen = sortedMunicipalities.length > 0 ? [sortedMunicipalities[0][0]] : [];
-
-  // Outras províncias (com escolas) para sugerir quando esta está vazia
-  const suggestedProvinces = useMemo(() => {
-    if (!province) return [];
-    const counts = new Map<string, number>();
-    schools.forEach((s) => counts.set(s.province_id, (counts.get(s.province_id) || 0) + 1));
-    return provinces
-      .filter((p) => p.id !== province.id && (counts.get(p.id) || 0) > 0)
-      .map((p) => ({ ...p, schoolCount: counts.get(p.id) || 0 }))
-      .sort((a, b) => b.schoolCount - a.schoolCount)
-      .slice(0, 6);
-  }, [provinces, schools, province]);
-
-  // Resumo financeiro da província (todos os hooks ANTES dos early returns)
-  const financial = useFinancialSummary({ province: province?.name, enabled: !!province });
+  const defaultOpen = municipalitiesWith.length > 0 ? [municipalitiesWith[0].id] : [];
 
   // Early returns só DEPOIS de todos os hooks acima.
   if (loading) {
@@ -205,22 +291,29 @@ const ProvinciaEscolas = () => {
     );
   }
 
-  if (error) {
+  const notFound = error instanceof ApiError && error.status === 404;
+
+  if (error && !notFound) {
+    const denied = error instanceof ApiError && error.status === 403;
     return (
       <div className="space-y-6">
         <Link to="/escolas">
           <Button variant="ghost" className="gap-2"><ArrowLeft className="h-4 w-4" />Voltar</Button>
         </Link>
-        <ErrorState
-          title="Não foi possível carregar as escolas"
-          description="Ocorreu um erro ao obter as províncias e escolas. Verifique a sua ligação e tente novamente."
-          onRetry={refetch}
-        />
+        <Card>
+          <ErrorState
+            title={denied ? "Sem acesso às escolas de campo" : "Não foi possível carregar a província"}
+            description={getErrorMessage(error)}
+            error={error instanceof Error ? error : null}
+            onRetry={denied ? undefined : () => refetch()}
+          />
+          {isFetching && <p className="pb-6 text-center text-xs text-muted-foreground">A tentar novamente…</p>}
+        </Card>
       </div>
     );
   }
 
-  if (!province) {
+  if (!province || !totals) {
     return (
       <div className="space-y-6">
         <Link to="/escolas">
@@ -229,7 +322,7 @@ const ProvinciaEscolas = () => {
         <EmptyState
           icon={MapPin}
           title="Província não encontrada"
-          description="A província pedida não existe ou ainda não foi sincronizada."
+          description={`Não existe nenhuma província com o endereço "${slug}". Volte às Escolas de Campo e escolha uma província da lista.`}
         />
       </div>
     );
@@ -260,7 +353,8 @@ const ProvinciaEscolas = () => {
         <div>
           <h1 className="page-title">{province.name}</h1>
           <p className="text-muted-foreground text-sm mt-1">
-            Escolas de campo na província de {province.name} • Capital: {province.capital}
+            Escolas de campo na província de {province.name}
+            {province.capital ? ` • Capital: ${province.capital}` : ""}
           </p>
         </div>
       </div>
@@ -269,32 +363,31 @@ const ProvinciaEscolas = () => {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <Card className="p-4">
           <p className="text-xs text-muted-foreground">Total Escolas</p>
-          <p className="text-2xl font-bold">{provSchools.length}</p>
+          <p className="text-2xl font-bold">{fmt(totals.ecas)}</p>
         </Card>
         <Card className="p-4">
           <p className="text-xs text-muted-foreground">Total Produtores</p>
-          <p className="text-2xl font-bold">{provSchools.reduce((s, sc) => s + Number(sc.total_farmers || 0), 0)}</p>
+          <p className="text-2xl font-bold">{fmt(totals.farmers)}</p>
         </Card>
         <Card className="p-4">
-          <p className="text-xs text-muted-foreground">Municípios</p>
-          <p className="text-2xl font-bold">{provMunicipalities.length}</p>
+          <p className="text-xs text-muted-foreground">Municípios com escolas</p>
+          <p className="text-2xl font-bold">
+            {fmt(totals.municipalities_with_ecas)}
+            <span className="text-sm font-normal text-muted-foreground"> de {fmt(totals.municipalities)}</span>
+          </p>
         </Card>
         <Card className="p-4">
           <p className="text-xs text-muted-foreground">Escolas Activas</p>
-          <p className="text-2xl font-bold">{provSchools.filter((s) => s.status === "Ativa").length}</p>
+          <p className="text-2xl font-bold">{fmt(totals.active)}</p>
         </Card>
       </div>
 
       {/* Resumo Financeiro da Província */}
-      <FinancialSummaryCards
-        title={`Resumo Financeiro — ${province.name}`}
-        data={financial.data}
-        loading={financial.isLoading}
-        error={financial.error as Error | null}
-      />
+      {/* Só com a permissão farmers.view (a API manda finance = null sem ela). */}
+      {financial && <FinancialSummaryCards title={`Resumo Financeiro — ${province.name}`} data={financial} />}
 
       {/* Conteúdo principal: empty state amigável OU tabs */}
-      {provSchools.length === 0 ? (
+      {!hasSchools ? (
         <Card className="p-8 md:p-12">
           <div className="flex flex-col items-center text-center max-w-xl mx-auto">
             <div className="mb-5 h-20 w-20 rounded-full bg-primary/10 flex items-center justify-center">
@@ -305,8 +398,8 @@ const ProvinciaEscolas = () => {
             </h2>
             <p className="text-sm text-muted-foreground mb-6">
               Esta província ainda não tem escolas de campo registadas
-              {provMunicipalities.length > 0
-                ? ` em nenhum dos seus ${provMunicipalities.length} municípios.`
+              {totals.municipalities > 0
+                ? ` em nenhum dos seus ${totals.municipalities} municípios.`
                 : "."}{" "}
               Volte à lista geral ou escolha outra província para continuar.
             </p>
@@ -331,7 +424,7 @@ const ProvinciaEscolas = () => {
                         <MapPin className="h-3.5 w-3.5 text-primary" />
                         {p.name}
                         <Badge variant="secondary" className="text-xs ml-1">
-                          {p.schoolCount}
+                          {fmt(p.ecas)}
                         </Badge>
                       </Button>
                     </Link>
@@ -344,14 +437,14 @@ const ProvinciaEscolas = () => {
       ) : (
         <Tabs defaultValue="por-municipio" className="space-y-4">
         <TabsList>
-          <TabsTrigger value="por-municipio">Visão por Município ({sortedMunicipalities.length})</TabsTrigger>
-          <TabsTrigger value="todas">Todas as Escolas ({provSchools.length})</TabsTrigger>
+          <TabsTrigger value="por-municipio">Visão por Município ({municipalitiesWith.length})</TabsTrigger>
+          <TabsTrigger value="todas">Todas as Escolas ({fmt(totals.ecas)})</TabsTrigger>
           <TabsTrigger value="sem-escolas">Sem Escolas ({municipalitiesWithout.length})</TabsTrigger>
         </TabsList>
 
         {/* Tab 1: Por Município com Accordion */}
         <TabsContent value="por-municipio" className="space-y-2">
-          {sortedMunicipalities.length === 0 ? (
+          {municipalitiesWith.length === 0 ? (
             <EmptyState
               icon={MapPin}
               title="Nenhum município com escolas"
@@ -359,27 +452,23 @@ const ProvinciaEscolas = () => {
             />
           ) : (
             <Accordion type="multiple" defaultValue={defaultOpen} className="space-y-2">
-              {sortedMunicipalities.map(([munId, { name, schools: municipalitySchools }]) => (
+              {municipalitiesWith.map((municipality) => (
                 <AccordionItem
-                  key={munId}
-                  value={munId}
+                  key={municipality.id}
+                  value={municipality.id}
                   className="border rounded-lg px-4 bg-card"
                 >
                   <AccordionTrigger className="hover:no-underline">
                     <div className="flex items-center gap-3 flex-1">
                       <MapPin className="h-4 w-4 text-primary shrink-0" />
-                      <span className="font-heading font-semibold text-base">{name}</span>
+                      <span className="font-heading font-semibold text-base">{municipality.name}</span>
                       <Badge variant="outline" className="text-xs ml-auto mr-2">
-                        {municipalitySchools.length} escola(s) • {municipalitySchools.reduce((s, sc) => s + Number(sc.total_farmers || 0), 0)} produtores
+                        {fmt(municipality.ecas)} {municipality.ecas === 1 ? "escola" : "escolas"} • {fmt(municipality.farmers)} produtores
                       </Badge>
                     </div>
                   </AccordionTrigger>
                   <AccordionContent>
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pt-2">
-                      {municipalitySchools.map((school, i) => (
-                        <SchoolCard key={school.id} school={school} index={i} />
-                      ))}
-                    </div>
+                    <MunicipalitySchools municipalityId={municipality.id} />
                   </AccordionContent>
                 </AccordionItem>
               ))}
@@ -399,35 +488,22 @@ const ProvinciaEscolas = () => {
                 className="pl-9"
               />
             </div>
-            <Select value={statusFilter} onValueChange={setStatusFilter}>
+            <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as "all" | EcaStatus)}>
               <SelectTrigger className="w-full sm:w-[180px]">
                 <SelectValue placeholder="Estado" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">Todos os estados</SelectItem>
-                <SelectItem value="Ativa">Ativa</SelectItem>
-                <SelectItem value="Inativa">Inativa</SelectItem>
+                <SelectItem value="active">{ECA_STATUS_LABELS.active}</SelectItem>
+                <SelectItem value="inactive">{ECA_STATUS_LABELS.inactive}</SelectItem>
               </SelectContent>
             </Select>
           </div>
-          {filteredSchools.length === 0 ? (
-            <EmptyState
-              icon={Search}
-              title="Nenhuma escola encontrada"
-              description="Tente ajustar a pesquisa ou o filtro de estado."
-            />
-          ) : (
-            <>
-              <p className="text-xs text-muted-foreground">
-                A mostrar {filteredSchools.length} de {provSchools.length} escolas.
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {filteredSchools.map((school, i) => (
-                  <SchoolCard key={school.id} school={school} index={i} />
-                ))}
-              </div>
-            </>
-          )}
+          <SchoolGrid
+            query={allSchools}
+            emptyTitle="Nenhuma escola encontrada"
+            emptyDescription="Nenhuma escola corresponde à pesquisa ou ao estado escolhido. Ajuste os filtros e tente novamente."
+          />
         </TabsContent>
 
         {/* Tab 3: Municípios sem escolas */}

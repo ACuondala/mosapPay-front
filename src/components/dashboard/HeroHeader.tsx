@@ -5,14 +5,16 @@ import { Button } from "@/components/ui/button";
 
 interface HeroHeaderProps {
   roleName: string;
-  filterScope: "global" | "province" | "eca" | string;
+  /** "global" (vê tudo) ou "restricted" (só as províncias/ECAs atribuídas). */
+  filterScope: string;
   filterLabel?: string;
-  volumeFormatted: string;
+  highlightLabel: string;
+  highlightValue: string;
   onRefresh?: () => void;
   refreshing?: boolean;
 }
 
-const HeroHeader = ({ roleName, filterScope, filterLabel, volumeFormatted, onRefresh, refreshing }: HeroHeaderProps) => {
+const HeroHeader = ({ roleName, filterScope, filterLabel, highlightLabel, highlightValue, onRefresh, refreshing }: HeroHeaderProps) => {
   const today = new Date().toLocaleDateString("pt-AO", {
     weekday: "long",
     day: "2-digit",
@@ -70,7 +72,7 @@ const HeroHeader = ({ roleName, filterScope, filterLabel, volumeFormatted, onRef
                 style={{ color: "hsl(var(--sidebar-foreground))" }}
               >
                 <Filter className="h-3 w-3" />
-                {filterScope === "province" ? "Províncias" : "ECAs"}: {filterLabel}
+                Âmbito: {filterLabel}
               </Badge>
             )}
           </div>
@@ -104,13 +106,13 @@ const HeroHeader = ({ roleName, filterScope, filterLabel, volumeFormatted, onRef
                     className="text-[10px] font-semibold uppercase tracking-wider"
                     style={{ color: "hsl(var(--sidebar-foreground) / 0.6)" }}
                   >
-                    Volume Movimentado
+                    {highlightLabel}
                   </p>
                   <p
                     className="font-heading text-xl md:text-2xl font-bold tracking-tight truncate"
                     style={{ color: "hsl(var(--sidebar-foreground))" }}
                   >
-                    {volumeFormatted}
+                    {highlightValue}
                   </p>
                 </div>
               </div>

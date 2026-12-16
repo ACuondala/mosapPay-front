@@ -1,229 +1,356 @@
-import { useState, useEffect, useCallback } from "react";
-import { useOutletContext } from "react-router-dom";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
-import { Loader2, FileText, Plus, RefreshCw, CheckCircle2, Clock } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  FileText,
+  Loader2,
+  Lock,
+  Plus,
+  RefreshCw,
+} from "lucide-react";
 import { toast } from "sonner";
-import { invoiceSeriesApi, getErrorMessage, ApiError, type InvoiceSeries } from "@/integrations/api/client";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import PageHeader from "@/components/PageHeader";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { getErrorMessage, getFieldErrors } from "@/integrations/api/client";
+import {
+  type PortalInvoiceSeries,
+  supplierPortalApi,
+} from "@/integrations/api/supplierPortal";
 
-const SERIES_TYPES = [
-  { value: "FT", label: "FT — Factura" },
-  { value: "FR", label: "FR — Factura/Recibo" },
-  { value: "NC", label: "NC — Nota de Crédito" },
-  { value: "ND", label: "ND — Nota de Débito" },
-  { value: "TV", label: "TV — Talão de Venda" },
-  { value: "FA", label: "FA — Factura de Adiantamento" },
-  { value: "RC", label: "RC — Recibo Emitido" },
-  { value: "RG", label: "RG — Recibo Geral" },
-  { value: "FG", label: "FG — Factura Global" },
-  { value: "GF", label: "GF — Factura Genérica" },
-  { value: "AC", label: "AC — Aviso de Cobrança" },
-  { value: "AR", label: "AR — Aviso de Cobrança/Recibo" },
-];
+const TIPOS: { value: PortalInvoiceSeries["document_type"]; label: string }[] =
+  [
+    { value: "FR", label: "FR — Factura/Recibo (vendas no POS)" },
+    { value: "FT", label: "FT — Factura" },
+    { value: "NC", label: "NC — Nota de Crédito" },
+    { value: "RC", label: "RC — Recibo" },
+    { value: "RG", label: "RG — Outros Recibos" },
+  ];
 
-const currentYear = new Date().getFullYear();
+const anoActual = new Date().getFullYear();
 
-const defaultForm = {
-  series: "",
-  fiscal_year: currentYear,
-  series_contingency_indicator: "N" as "N" | "C",
+const formVazio = {
+  document_type: "FR" as PortalInvoiceSeries["document_type"],
+  fiscal_year: anoActual,
+  establishment: "SEDE",
 };
 
+/**
+ * Séries de facturação da empresa. O código da série e o intervalo de números
+ * são pedidos à AGT pela API (ex.: FR6126S7785N); a numeração é só desta empresa.
+ */
 const FornecedorSeries = () => {
-  const { supplier } = useOutletContext<{ supplier: { id: string } }>();
-  const [seriesList, setSeriesList] = useState<InvoiceSeries[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState(defaultForm);
+  const [series, setSeries] = useState<PortalInvoiceSeries[]>([]);
+  const [aCarregar, setACarregar] = useState(true);
+  const [aGravar, setAGravar] = useState(false);
+  const [mostrarForm, setMostrarForm] = useState(false);
+  const [form, setForm] = useState(formVazio);
+  const [erros, setErros] = useState<Record<string, string>>({});
 
-  const fetchSeries = useCallback(async () => {
-    setIsLoading(true);
+  const carregar = useCallback(async () => {
+    setACarregar(true);
     try {
-      const result = await invoiceSeriesApi.list({ supplier_id: supplier.id });
-      setSeriesList(result);
-    } catch {
-      toast.error("Erro ao carregar séries");
+      setSeries(await supplierPortalApi.invoiceSeries());
+    } catch (e) {
+      toast.error("Erro ao carregar séries", {
+        description: getErrorMessage(e),
+      });
     } finally {
-      setIsLoading(false);
+      setACarregar(false);
     }
-  }, [supplier.id]);
+  }, []);
 
   useEffect(() => {
-    fetchSeries();
-  }, [fetchSeries]);
+    carregar();
+  }, [carregar]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const gravar = async (e: React.FormEvent) => {
     e.preventDefault();
-
-    if (!form.series) {
-      toast.error("Seleccione o tipo de série");
-      return;
-    }
-
-    setIsSubmitting(true);
+    setAGravar(true);
+    setErros({});
     try {
-      await invoiceSeriesApi.create({
-        series: form.series,
+      const s = await supplierPortalApi.createInvoiceSeries({
+        document_type: form.document_type,
         fiscal_year: form.fiscal_year,
-        series_contingency_indicator: form.series_contingency_indicator,
-        supplier_id: supplier.id,
+        establishment: form.establishment.trim().toUpperCase(),
       });
-
-      toast.success(`Série ${form.series} solicitada à AGT com sucesso!`);
-      setShowForm(false);
-      setForm(defaultForm);
-      fetchSeries();
+      toast.success(`Série ${s.series} atribuída pela AGT`);
+      setMostrarForm(false);
+      setForm({
+        ...formVazio,
+        establishment: s.establishment || formVazio.establishment,
+      });
+      carregar();
     } catch (err) {
-      const data = err instanceof ApiError ? (err.body as any) : undefined;
-      if (err instanceof ApiError && err.status === 409) {
-        toast.warning(data?.message || "Série já registada", {
-          description: data?.agt_series_code ? `Código: ${data.agt_series_code}` : undefined,
-        });
-        fetchSeries();
-      } else {
-        const agtErrors: string[] = data?.agt_errors
-          ? Array.isArray(data.agt_errors)
-            ? data.agt_errors.map((e: any) => e.errorDescription ?? String(e))
-            : [JSON.stringify(data.agt_errors)]
-          : [];
-        toast.error("Erro ao solicitar série", {
-          description: agtErrors.length ? agtErrors.join(" | ") : getErrorMessage(err),
-        });
-      }
+      setErros(getFieldErrors(err));
+      toast.error("Não foi possível registar a série", {
+        description: getErrorMessage(err),
+      });
     } finally {
-      setIsSubmitting(false);
+      setAGravar(false);
     }
   };
 
+  const fechar = async (s: PortalInvoiceSeries) => {
+    if (
+      !window.confirm(
+        `Fechar a série ${s.series}? Deixa de ser usada para novos documentos.`,
+      )
+    )
+      return;
+    try {
+      await supplierPortalApi.closeInvoiceSeries(s.id);
+      toast.success(`Série ${s.series} fechada`);
+      carregar();
+    } catch (err) {
+      toast.error("Não foi possível fechar a série", {
+        description: getErrorMessage(err),
+      });
+    }
+  };
+
+  const temFrActiva = series.some(
+    (s) =>
+      s.document_type === "FR" &&
+      s.status === "ativa" &&
+      s.fiscal_year === anoActual,
+  );
+
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-xl font-heading font-bold flex items-center gap-2">
-          <FileText className="h-5 w-5 text-primary" /> Séries de Facturação
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          Séries próprias para a numeração dos seus documentos fiscais (facturas, notas de crédito, etc.)
+      <PageHeader
+        title="Séries de Facturação"
+        description="Séries atribuídas pela AGT para numerar os seus documentos fiscais"
+        icon={FileText}
+      />
+
+      {!aCarregar && !temFrActiva && (
+        <p className="rounded-md border border-amber-500/40 bg-amber-50 p-3 text-sm dark:bg-amber-950/40">
+          Sem uma série FR activa para {anoActual} não é possível vender no POS.
+          Peça uma série FR em «Nova série».
         </p>
-      </div>
+      )}
 
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <CardTitle className="text-base">As suas séries</CardTitle>
-              <CardDescription>Solicite e consulte as séries registadas para a sua loja</CardDescription>
+              <CardDescription>
+                Uma série por tipo de documento e ano fiscal
+              </CardDescription>
             </div>
             <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={fetchSeries} disabled={isLoading}>
-                <RefreshCw className={`h-4 w-4 ${isLoading ? "animate-spin" : ""}`} />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={carregar}
+                disabled={aCarregar}
+                aria-label="Actualizar"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${aCarregar ? "animate-spin" : ""}`}
+                />
               </Button>
-              <Button size="sm" onClick={() => setShowForm((v) => !v)} variant={showForm ? "outline" : "default"}>
-                <Plus className="h-4 w-4 mr-1" />
-                {showForm ? "Cancelar" : "Nova Série"}
+              <Button
+                size="sm"
+                onClick={() => {
+                  if (!mostrarForm)
+                    setForm({
+                      ...formVazio,
+                      establishment:
+                        series[0]?.establishment || formVazio.establishment,
+                    });
+                  setErros({});
+                  setMostrarForm((v) => !v);
+                }}
+                variant={mostrarForm ? "outline" : "default"}
+              >
+                <Plus className="mr-1 h-4 w-4" />
+                {mostrarForm ? "Cancelar" : "Nova série"}
               </Button>
             </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-6">
-          {showForm && (
-            <form onSubmit={handleSubmit} className="p-4 border rounded-lg space-y-4 bg-secondary/20">
-              <h4 className="font-medium text-sm">Solicitar Nova Série</h4>
-              <div className="grid gap-4 md:grid-cols-2">
+          {mostrarForm && (
+            <form
+              onSubmit={gravar}
+              className="space-y-4 rounded-lg border bg-secondary/20 p-4"
+            >
+              <div className="grid gap-4 md:grid-cols-3">
                 <div className="space-y-2">
-                  <Label>Tipo de Documento *</Label>
-                  <Select value={form.series} onValueChange={(v) => setForm((f) => ({ ...f, series: v }))}>
+                  <Label>Tipo de documento *</Label>
+                  <Select
+                    value={form.document_type}
+                    onValueChange={(v) =>
+                      setForm((f) => ({
+                        ...f,
+                        document_type:
+                          v as PortalInvoiceSeries["document_type"],
+                      }))
+                    }
+                  >
                     <SelectTrigger>
-                      <SelectValue placeholder="Seleccione o tipo..." />
+                      <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {SERIES_TYPES.map((t) => (
-                        <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
+                      {TIPOS.map((t) => (
+                        <SelectItem key={t.value} value={t.value}>
+                          {t.label}
+                        </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
+                  {erros.document_type && (
+                    <p className="text-xs text-destructive">
+                      {erros.document_type}
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="fiscal_year">Ano Fiscal *</Label>
+                  <Label htmlFor="fiscal_year">Ano fiscal *</Label>
                   <Input
                     id="fiscal_year"
                     type="number"
-                    min={2020}
-                    max={2099}
+                    min={2024}
+                    max={2100}
                     value={form.fiscal_year}
-                    onChange={(e) => setForm((f) => ({ ...f, fiscal_year: parseInt(e.target.value) || currentYear }))}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        fiscal_year: parseInt(e.target.value) || anoActual,
+                      }))
+                    }
                   />
+                  {erros.fiscal_year && (
+                    <p className="text-xs text-destructive">
+                      {erros.fiscal_year}
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-2">
-                  <Label>Indicador de Contingência</Label>
-                  <Select
-                    value={form.series_contingency_indicator}
-                    onValueChange={(v: "N" | "C") => setForm((f) => ({ ...f, series_contingency_indicator: v }))}
-                  >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="N">N — Normal</SelectItem>
-                      <SelectItem value="C">C — Contingência</SelectItem>
-                    </SelectContent>
-                  </Select>
+                  <Label htmlFor="establishment">Estabelecimento *</Label>
+                  <Input
+                    id="establishment"
+                    placeholder="SEDE"
+                    value={form.establishment}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        establishment: e.target.value.toUpperCase(),
+                      }))
+                    }
+                    maxLength={200}
+                    required
+                  />
+                  {erros.establishment && (
+                    <p className="text-xs text-destructive">
+                      {erros.establishment}
+                    </p>
+                  )}
                 </div>
               </div>
-              <Button type="submit" disabled={isSubmitting} className="w-full">
-                {isSubmitting ? (
-                  <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> A solicitar...</>
+              <p className="text-xs text-muted-foreground">
+                O código da série e o intervalo de números são atribuídos pela
+                AGT.
+              </p>
+              <Button
+                type="submit"
+                disabled={aGravar || !form.establishment.trim()}
+                className="w-full"
+              >
+                {aGravar ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 ) : (
-                  <><Plus className="h-4 w-4 mr-2" /> Solicitar Série</>
+                  <Plus className="mr-2 h-4 w-4" />
                 )}
+                {aGravar ? "A pedir à AGT..." : "Pedir série à AGT"}
               </Button>
             </form>
           )}
 
-          {isLoading ? (
+          {aCarregar ? (
             <div className="flex items-center justify-center py-10 text-muted-foreground">
-              <Loader2 className="h-6 w-6 animate-spin mr-2" /> A carregar séries...
+              <Loader2 className="mr-2 h-6 w-6 animate-spin" /> A carregar
+              séries...
             </div>
-          ) : seriesList.length === 0 ? (
-            <div className="text-center py-10 text-muted-foreground">
-              <FileText className="h-10 w-10 mx-auto mb-2 opacity-40" />
-              <p className="text-sm">Nenhuma série própria registada.</p>
-              <p className="text-xs mt-1">Sem série própria, as suas facturas usam a numeração geral. Clique em "Nova Série" para pedir uma só sua.</p>
+          ) : series.length === 0 ? (
+            <div className="py-10 text-center text-muted-foreground">
+              <FileText className="mx-auto mb-2 h-10 w-10 opacity-40" />
+              <p className="text-sm">Nenhuma série registada.</p>
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-border text-left">
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Tipo</th>
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Estab.</th>
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Ano</th>
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Código AGT</th>
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Docs emitidos</th>
-                    <th className="py-2 px-3 font-medium text-muted-foreground">Estado</th>
+                  <tr className="border-b text-left text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Tipo</th>
+                    <th className="px-3 py-2 font-medium">Código AGT</th>
+                    <th className="px-3 py-2 font-medium">Ano</th>
+                    <th className="px-3 py-2 font-medium">Estab.</th>
+                    <th className="px-3 py-2 text-right font-medium">
+                      Docs emitidos
+                    </th>
+                    <th className="px-3 py-2 font-medium">Intervalo</th>
+                    <th className="px-3 py-2 font-medium">Estado</th>
+                    <th className="px-3 py-2" />
                   </tr>
                 </thead>
                 <tbody>
-                  {seriesList.map((s) => (
-                    <tr key={s.id} className="border-b border-border/50 hover:bg-secondary/20 transition-colors">
-                      <td className="py-2 px-3 font-mono font-semibold">{s.series}</td>
-                      <td className="py-2 px-3 font-mono">{s.establishment}</td>
-                      <td className="py-2 px-3">{s.fiscal_year}</td>
-                      <td className="py-2 px-3 font-mono text-xs">
-                        {s.agt_series_code ?? <span className="text-muted-foreground">—</span>}
+                  {series.map((s) => (
+                    <tr key={s.id} className="border-b border-border/50">
+                      <td className="px-3 py-2 font-mono font-semibold">
+                        {s.document_type}
                       </td>
-                      <td className="py-2 px-3 text-center">{s.counter}</td>
-                      <td className="py-2 px-3">
-                        {s.registered_agt ? (
-                          <Badge className="bg-success/20 text-success border-success/30 gap-1">
-                            <CheckCircle2 className="h-3 w-3" /> Registada
+                      <td className="px-3 py-2 font-mono text-xs">
+                        {s.series}
+                      </td>
+                      <td className="px-3 py-2">{s.fiscal_year}</td>
+                      <td className="px-3 py-2">{s.establishment}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {s.counter}
+                      </td>
+                      <td className="px-3 py-2 text-xs tabular-nums text-muted-foreground">
+                        {s.first_number || s.last_number
+                          ? `${s.first_number ?? 1}–${s.last_number ?? "∞"}`
+                          : "—"}
+                      </td>
+                      <td className="px-3 py-2">
+                        {s.status === "ativa" ? (
+                          <Badge className="gap-1 border-success/30 bg-success/20 text-success">
+                            <CheckCircle2 className="h-3 w-3" /> Activa
                           </Badge>
                         ) : (
-                          <Badge variant="outline" className="bg-amber-500/10 text-amber-600 border-amber-400/30 gap-1">
-                            <Clock className="h-3 w-3" /> Pendente
+                          <Badge variant="outline" className="gap-1">
+                            <Lock className="h-3 w-3" /> Fechada
                           </Badge>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        {s.status === "ativa" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => fechar(s)}
+                          >
+                            Fechar
+                          </Button>
                         )}
                       </td>
                     </tr>
@@ -233,8 +360,10 @@ const FornecedorSeries = () => {
             </div>
           )}
 
-          <p className="text-xs text-muted-foreground bg-secondary/30 rounded-lg p-3">
-            <strong>Nota:</strong> Cada série é sua — a numeração das suas facturas não é partilhada com outros fornecedores. O número de estabelecimento é atribuído automaticamente (é o mesmo para todas as suas séries). Se não pedir nenhuma, as suas vendas continuam a ser facturadas normalmente pela numeração geral.
+          <p className="rounded-lg bg-secondary/30 p-3 text-xs text-muted-foreground">
+            <strong>Nota:</strong> as vendas do POS emitem uma Factura/Recibo
+            (FR) quando ficam totalmente pagas, com a série FR activa do ano. A
+            numeração é só da sua empresa.
           </p>
         </CardContent>
       </Card>

@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useState, useCallback, useMemo, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { getToken } from "@/integrations/api/client";
 import { authApi, type ApiUser } from "@/integrations/api/auth";
 
@@ -48,6 +49,9 @@ export const useAuth = () => useContext(AuthContext);
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [authUser, setAuthUser] = useState<ApiUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const queryClient = useQueryClient();
+  const sessionUserId = useRef<string | null>(null);
+  sessionUserId.current = authUser?.id ?? null;
 
   // Restaura a sessão: com token, a API diz quem é o utilizador; um token
   // expirado ou revogado devolve 401 e o cliente HTTP limpa-o.
@@ -88,10 +92,15 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     return () => document.removeEventListener("visibilitychange", refresh);
   }, []);
 
+  // O login não recarrega a página: com outro utilizador (ou sem sessão
+  // antes), descarta o que ficou em cache, para os ecrãs pedirem dados novos.
+  // Atualizar o próprio perfil mantém a cache.
   const setSession = useCallback((u: ApiUser) => {
+    if (sessionUserId.current !== u.id) queryClient.clear();
+    sessionUserId.current = u.id;
     setAuthUser(u);
     setAuthReady(true);
-  }, []);
+  }, [queryClient]);
 
   const clearSession = useCallback((redirectTo: string = "/auth") => {
     const revoke = getToken() ? authApi.logout().catch(() => {}) : Promise.resolve();

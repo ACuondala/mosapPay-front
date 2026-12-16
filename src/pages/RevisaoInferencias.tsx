@@ -1,703 +1,511 @@
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, fetchAllApiPages } from "@/integrations/api/client";
-import { useAuth } from "@/hooks/useAuth";
+import { toast } from "sonner";
+import {
+  CheckCheck, CheckCircle2, ExternalLink, Loader2, Pencil, RefreshCw, RotateCcw, Search, Sparkles, XCircle,
+} from "lucide-react";
 import PageHeader from "@/components/PageHeader";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import ListPager from "@/components/ListPager";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
-import { Slider } from "@/components/ui/slider";
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select";
-import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from "@/components/ui/table";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
-} from "@/components/ui/tooltip";
-import { Checkbox } from "@/components/ui/checkbox";
 import { EmptyState } from "@/components/ui/empty-state";
-import { toast } from "sonner";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAuth } from "@/hooks/useAuth";
+import { useMunicipalityOptions, useProvinceOptions } from "@/hooks/useFarmers";
 import {
-  CheckCheck, CheckCircle2, XCircle, Pencil, Sparkles, RefreshCw, Search, ExternalLink, Loader2,
-} from "lucide-react";
+  type AcceptResult,
+  type InferenceSource,
+  type LocationInference,
+  type LocationInferenceFilters,
+  useLocationInferenceActions,
+  useLocationInferences,
+} from "@/hooks/useLocationInferences";
+import { useDebouncedValue } from "@/hooks/useServerTable";
+import { getErrorMessage } from "@/integrations/api/client";
 
-type Field = "province" | "municipality" | "school";
+const PER_PAGE = 25;
 
-type FarmerRow = {
-  id: string;
-  code: string;
-  full_name: string;
-  phone: string | null;
-  province: string | null;
-  municipality: string | null;
-  school: string | null;
-};
-
-type Suggestion = {
-  field: Field;
-  value: string;
-  source: string;
-  confidence: number;
-  votes?: number;
-  total_neighbors?: number;
-  min_phone_distance?: number;
-  alternatives?: Array<{ school?: string; municipality?: string; province?: string; votes?: number; dist_min?: number }>;
-  audit_id: string;
-};
-
-type RowItem = FarmerRow & {
-  missing: Field[];
-  suggestions: Partial<Record<Field, Suggestion>>;
-};
-
-const UNKNOWN_VALUES = new Set(["", "ECA Desconhecida", "Desconhecida", "Desconhecido", "N/A", "-"]);
-
-const isMissing = (v: string | null | undefined) => !v || UNKNOWN_VALUES.has(v.trim());
-
-const FIELD_LABEL: Record<Field, string> = {
-  province: "Província",
-  municipality: "Município",
-  school: "ECA",
-};
-
-const SOURCE_LABEL: Record<string, string> = {
-  phone_neighbor_cluster: "Cluster telefone",
-  same_phone: "Mesmo telefone",
+const SOURCE_LABEL: Record<InferenceSource, string> = {
   shared_bi: "BI partilhado",
-  shared_phone: "Telefone partilhado",
-  eca: "Pela ECA",
-  gps_neighbor: "Parcela GPS próxima",
-  gps: "Parcela GPS",
+  same_phone: "Mesmo telefone",
+  single_eca: "Única ECA do município",
+  phone_neighbor_cluster: "Telefones vizinhos",
 };
 
-function confidenceBadge(c: number) {
+function confidenceClass(c: number) {
   if (c >= 85) return "bg-success/15 text-success border-success/30";
   if (c >= 60) return "bg-warning/15 text-warning border-warning/30";
   return "bg-muted text-muted-foreground border-border";
 }
 
+function SuggestionCell({ row }: { row: LocationInference }) {
+  const s = row.suggestion;
+  if (!s) return <span className="text-xs italic text-muted-foreground">Sem sugestão automática</span>;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div className="cursor-help">
+          <div className="font-medium">{s.eca ?? "—"}</div>
+          <div className="mt-1 flex items-center gap-2">
+            <Badge variant="outline" className={confidenceClass(s.confidence)}>{s.confidence}%</Badge>
+            <span className="text-xs text-muted-foreground">{SOURCE_LABEL[s.source] ?? s.source}</span>
+          </div>
+        </div>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">
+        <div className="space-y-1 text-xs">
+          {s.source === "phone_neighbor_cluster" ? (
+            <>
+              <div>{s.votes}/{s.total_neighbors} vizinhos nesta ECA • número mais próximo a {s.min_phone_distance}</div>
+              <div>
+                Confiança = acerto medido em {s.calibration_sample ?? 0} casos semelhantes
+                {(s.calibration_sample ?? 0) < 30 && " (amostra pequena: confiança limitada)"}
+              </div>
+            </>
+          ) : (
+            <div>{SOURCE_LABEL[s.source]}</div>
+          )}
+          {s.alternatives.length > 0 && (
+            <div>
+              <div className="mt-1 font-semibold">Alternativas:</div>
+              {s.alternatives.map((a) => <div key={a.eca_id}>• {a.eca ?? "—"} ({a.votes} votos)</div>)}
+            </div>
+          )}
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+const SKIP_REASON: Record<AcceptResult["skipped"][number]["reason"], string> = {
+  not_found: "já tem ECA ou fora do âmbito",
+  no_suggestion: "sem sugestão",
+  low_confidence: "confiança baixa",
+  stale: "sugestão desactualizada",
+};
+
+function describeSkipped(result: AcceptResult) {
+  if (!result.skipped.length) return undefined;
+  const counts = result.skipped.reduce<Record<string, number>>((acc, s) => {
+    acc[s.reason] = (acc[s.reason] ?? 0) + 1;
+    return acc;
+  }, {});
+  return "Ignoradas: " + Object.entries(counts).map(([r, n]) => `${n} ${SKIP_REASON[r as keyof typeof SKIP_REASON] ?? r}`).join(", ");
+}
+
 export default function RevisaoInferencias() {
-  const { user, profile } = useAuth();
-  const [loading, setLoading] = useState(true);
-  const [rows, setRows] = useState<RowItem[]>([]);
-  const [rejected, setRejected] = useState<Set<string>>(new Set()); // `${code}|${field}`
-  const [showRejected, setShowRejected] = useState(false);
-  const [provinces, setProvinces] = useState<{ id: string; name: string }[]>([]);
-  const [municipalities, setMunicipalities] = useState<{ id: string; name: string; province_id: string }[]>([]);
-  const [schools, setSchools] = useState<{ id: string; name: string; municipality_id: string | null; province_id: string | null }[]>([]);
+  const { hasPermission } = useAuth();
+  const canUpdate = hasPermission("farmers.update");
 
   const [search, setSearch] = useState("");
-  const [fieldFilter, setFieldFilter] = useState<"all" | Field>("all");
-  const [provinceFilter, setProvinceFilter] = useState<string>("all");
-  const [minConfidence, setMinConfidence] = useState<number>(0);
-  const [selected, setSelected] = useState<Set<string>>(new Set()); // `${code}|${field}`
-  const [busy, setBusy] = useState(false);
+  const [provinceId, setProvinceId] = useState("all");
+  const [withSuggestion, setWithSuggestion] = useState<LocationInferenceFilters["withSuggestion"]>("all");
+  const [minConfidence, setMinConfidence] = useState(0);
+  const [includeRejected, setIncludeRejected] = useState(false);
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [rejecting, setRejecting] = useState<LocationInference | null>(null);
+  const [rejectNotes, setRejectNotes] = useState("");
+  const [editing, setEditing] = useState<LocationInference | null>(null);
+  const [editProvince, setEditProvince] = useState("");
+  const [editMunicipality, setEditMunicipality] = useState("");
+  const [editEca, setEditEca] = useState("");
 
-  const [editFarmer, setEditFarmer] = useState<RowItem | null>(null);
-  const [editProvince, setEditProvince] = useState<string>("");
-  const [editMunicipality, setEditMunicipality] = useState<string>("");
-  const [editSchool, setEditSchool] = useState<string>("");
+  const debouncedSearch = useDebouncedValue(search, 350);
+  const debouncedConfidence = useDebouncedValue(minConfidence, 300);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      // 1) farmers candidates
-      const farmerList = await fetchAllApiPages<FarmerRow>("/farmer", {
-        _or: "province.is.null,province.eq.,municipality.is.null,municipality.eq.,school.is.null,school.eq.,school.eq.ECA Desconhecida",
-      }, 2000);
-      const codes = farmerList.map((f) => f.code);
+  const filters: LocationInferenceFilters = {
+    includeRejected, provinceId, withSuggestion, minConfidence: debouncedConfidence,
+    search: debouncedSearch, page, perPage: PER_PAGE,
+  };
+  const { data, isLoading, isFetching, error, refetch } = useLocationInferences(filters);
+  const { accept, reject, restore, assign } = useLocationInferenceActions();
+  const busy = accept.isPending || reject.isPending || restore.isPending || assign.isPending;
 
-      // 2) audit suggestions (latest per farmer/action) — ordenado por id (UUID
-      // ordenado por tempo de criação, tabela audit_logs não tem created_at).
-      const logs = codes.length
-        ? await fetchAllApiPages<any>("/audit-log", {
-            entity_id_in: codes.join(","),
-            action_in: "backfill_school,municipality_suggestion,auto_assign_municipality,auto_assign_failed",
-            order_by: "id",
-            order_dir: "desc",
-          })
-        : [];
+  const provinceOptions = useProvinceOptions();
+  const municipalityOptions = useMunicipalityOptions(editProvince || undefined);
+  const editEcas = useMemo(
+    () => (provinceOptions.data?.find((p) => p.id === editProvince)?.ecas ?? []).filter((e) => e.municipality_id === editMunicipality),
+    [provinceOptions.data, editProvince, editMunicipality],
+  );
 
-      // 3) rejected map
-      const rejLogs = codes.length
-        ? await fetchAllApiPages<any>("/audit-log", {
-            entity_id_in: codes.join(","),
-            action: "inference_rejected",
-          })
-        : [];
+  const rows = data?.data ?? [];
+  const stats = data?.stats;
+  const minBatch = data?.meta.batch_min_confidence ?? 75;
+  const eligibleOnPage = rows.filter((r) => !r.rejected && (r.suggestion?.confidence ?? 0) >= minBatch);
 
-      const rejSet = new Set<string>();
-      rejLogs.forEach((l: any) => {
-        const f = l.details?.field;
-        if (f) rejSet.add(`${l.entity_id}|${f}`);
-      });
-      setRejected(rejSet);
-
-      // pick latest suggestion per (code, field)
-      const sugMap = new Map<string, Suggestion>();
-      logs.forEach((l: any) => {
-        const d = l.details || {};
-        const code = l.entity_id;
-        const candidates: Array<{ field: Field; value?: string }> = [];
-        if (d.suggested_school) candidates.push({ field: "school", value: d.suggested_school });
-        if (d.assigned_school && !d.suggested_school) candidates.push({ field: "school", value: d.assigned_school });
-        if (d.municipality) candidates.push({ field: "municipality", value: d.municipality });
-        if (d.province) candidates.push({ field: "province", value: d.province });
-        candidates.forEach(({ field, value }) => {
-          if (!value) return;
-          const key = `${code}|${field}`;
-          if (sugMap.has(key)) return; // first wins = newest
-          sugMap.set(key, {
-            field,
-            value,
-            source: d.source || l.action,
-            confidence: Number(d.confidence ?? 0),
-            votes: d.votes,
-            total_neighbors: d.total_neighbors,
-            min_phone_distance: d.min_phone_distance,
-            alternatives: d.alternatives,
-            audit_id: l.id,
-          });
-        });
-      });
-
-      // build rows
-      const items: RowItem[] = farmerList.map((f) => {
-        const missing: Field[] = [];
-        if (isMissing(f.province)) missing.push("province");
-        if (isMissing(f.municipality)) missing.push("municipality");
-        if (isMissing(f.school)) missing.push("school");
-        const suggestions: Partial<Record<Field, Suggestion>> = {};
-        missing.forEach((field) => {
-          const s = sugMap.get(`${f.code}|${field}`);
-          if (s) suggestions[field] = s;
-        });
-        return { ...f, missing, suggestions };
-      });
-
-      setRows(items);
-    } catch (e: any) {
-      toast.error("Falha ao carregar revisões", { description: e.message });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    load();
-    (async () => {
-      const [p, m, s] = await Promise.all([
-        fetchAllApiPages<{ id: string; name: string }>("/province", { order_by: "name" }),
-        fetchAllApiPages<{ id: string; name: string; province_id: string }>("/municipality", { order_by: "name" }),
-        fetchAllApiPages<{ id: string; name: string; municipality_id: string | null; province_id: string | null }>("/school", { order_by: "name" }),
-      ]);
-      setProvinces(p);
-      setMunicipalities(m);
-      setSchools(s);
-    })();
-  }, [load]);
-
-  /* ───────── derived list ───────── */
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return rows
-      .map((r) => {
-        const fields = fieldFilter === "all" ? r.missing : r.missing.filter((f) => f === fieldFilter);
-        return { ...r, missing: fields };
-      })
-      .filter((r) => r.missing.length > 0)
-      .filter((r) => {
-        if (provinceFilter !== "all" && r.province !== provinceFilter) return false;
-        if (q && !r.full_name.toLowerCase().includes(q) && !r.code.toLowerCase().includes(q)) return false;
-        if (!showRejected) {
-          const allRejected = r.missing.every((f) => rejected.has(`${r.code}|${f}`));
-          if (allRejected) return false;
-        }
-        if (minConfidence > 0) {
-          const hasGood = r.missing.some((f) => (r.suggestions[f]?.confidence ?? 0) >= minConfidence);
-          if (!hasGood) return false;
-        }
-        return true;
-      });
-  }, [rows, fieldFilter, provinceFilter, search, showRejected, minConfidence, rejected]);
-
-  const stats = useMemo(() => {
-    let pending = 0;
-    let withSuggestion = 0;
-    let highConf = 0;
-    rows.forEach((r) => {
-      r.missing.forEach((f) => {
-        const key = `${r.code}|${f}`;
-        if (rejected.has(key)) return;
-        pending++;
-        const s = r.suggestions[f];
-        if (s) {
-          withSuggestion++;
-          if (s.confidence >= 75) highConf++;
-        }
-      });
-    });
-    return { pending, withSuggestion, highConf, rejected: rejected.size };
-  }, [rows, rejected]);
-
-  /* ───────── actions ───────── */
-
-  const writeUpdate = useCallback(async (farmerId: string, code: string, patch: Partial<Record<Field, string>>, audit: any) => {
-    await api.patch(`/farmer/${farmerId}`, patch);
-    await api.post("/audit-log", {
-      entity_type: "farmer",
-      entity_id: code,
-      action: audit.action,
-      user_id: user?.id ?? null,
-      user_name: profile?.full_name ?? user?.email ?? null,
-      details: audit.details,
-    });
-  }, [user, profile]);
-
-  const accept = async (row: RowItem, field: Field) => {
-    const s = row.suggestions[field];
-    if (!s) return;
-    setBusy(true);
-    try {
-      const patch: Partial<Record<Field, string>> = { [field]: s.value };
-      // when accepting school, opportunistically fill province/municipality from schools table
-      if (field === "school") {
-        const sc = schools.find((x) => x.name === s.value);
-        if (sc) {
-          const muni = municipalities.find((m) => m.id === sc.municipality_id);
-          const prov = provinces.find((p) => p.id === sc.province_id || p.id === muni?.province_id);
-          if (isMissing(row.municipality) && muni) patch.municipality = muni.name;
-          if (isMissing(row.province) && prov) patch.province = prov.name;
-        }
-      }
-      await writeUpdate(row.id, row.code, patch, {
-        action: "inference_accepted",
-        details: {
-          field, suggested: s.value, applied: patch, source: s.source, confidence: s.confidence, suggestion_audit_id: s.audit_id,
-        },
-      });
-      toast.success(`${FIELD_LABEL[field]} aceite para ${row.code}`);
-      await load();
-    } catch (e: any) {
-      toast.error("Erro ao aceitar", { description: e.message });
-    } finally {
-      setBusy(false);
-    }
+  const resetPage = <T,>(setter: (v: T) => void) => (v: T) => {
+    setter(v);
+    setPage(1);
+    setSelected(new Set());
   };
 
-  const reject = async (row: RowItem, field: Field) => {
-    const s = row.suggestions[field];
-    setBusy(true);
-    try {
-      await api.post("/audit-log", {
-        entity_type: "farmer",
-        entity_id: row.code,
-        action: "inference_rejected",
-        user_id: user?.id ?? null,
-        user_name: profile?.full_name ?? user?.email ?? null,
-        details: { field, suggested: s?.value ?? null, source: s?.source ?? null, confidence: s?.confidence ?? null },
-      });
-      setRejected((prev) => new Set(prev).add(`${row.code}|${field}`));
-      toast.success("Sugestão recusada");
-    } catch (e: any) {
-      toast.error("Erro ao recusar", { description: e.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const openEdit = (row: RowItem) => {
-    setEditFarmer(row);
-    setEditProvince(row.province ?? "");
-    setEditMunicipality(row.municipality ?? "");
-    setEditSchool(row.school && row.school !== "ECA Desconhecida" ? row.school : "");
-  };
-
-  const saveEdit = async () => {
-    if (!editFarmer) return;
-    const patch: Partial<Record<Field, string>> = {};
-    if (editProvince && editProvince !== editFarmer.province) patch.province = editProvince;
-    if (editMunicipality && editMunicipality !== editFarmer.municipality) patch.municipality = editMunicipality;
-    if (editSchool && editSchool !== editFarmer.school) patch.school = editSchool;
-    if (Object.keys(patch).length === 0) {
-      setEditFarmer(null);
-      return;
-    }
-    setBusy(true);
-    try {
-      await writeUpdate(editFarmer.id, editFarmer.code, patch, {
-        action: "inference_manual_override",
-        details: {
-          applied: patch,
-          suggestions: editFarmer.suggestions,
-          previous: { province: editFarmer.province, municipality: editFarmer.municipality, school: editFarmer.school },
-        },
-      });
-      toast.success("Localização actualizada");
-      setEditFarmer(null);
-      await load();
-    } catch (e: any) {
-      toast.error("Erro ao gravar", { description: e.message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleSelect = (key: string) => {
+  const toggle = (id: string) =>
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key); else next.add(key);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
-  };
 
-  const eligibleBatch = useMemo(() => {
-    const items: Array<{ row: RowItem; field: Field; sug: Suggestion }> = [];
-    filtered.forEach((r) => {
-      r.missing.forEach((f) => {
-        const s = r.suggestions[f];
-        if (s && s.confidence >= 75) items.push({ row: r, field: f, sug: s });
-      });
+  const runAccept = (body: { farmer_ids: string[] } | { all_eligible: true }, label: string) =>
+    accept.mutate(body, {
+      onSuccess: (result) => {
+        toast.success(`${result.applied} ${label}`, { description: describeSkipped(result) });
+        setSelected(new Set());
+        setConfirmAll(false);
+      },
+      onError: (e) => toast.error("Erro ao aceitar", { description: getErrorMessage(e) }),
     });
-    return items;
-  }, [filtered]);
 
-  const selectAll = () => {
-    setSelected(new Set(eligibleBatch.map(({ row, field }) => `${row.code}|${field}`)));
+  const acceptOne = (row: LocationInference) => runAccept({ farmer_ids: [row.farmer_id] }, `ECA aceite para ${row.code}`);
+
+  const confirmReject = () => {
+    if (!rejecting) return;
+    reject.mutate(
+      { farmerId: rejecting.farmer_id, notes: rejectNotes.trim() },
+      {
+        onSuccess: () => {
+          toast.success("Sugestão recusada");
+          setRejecting(null);
+          setRejectNotes("");
+        },
+        onError: (e) => toast.error("Erro ao recusar", { description: getErrorMessage(e) }),
+      },
+    );
   };
-  const clearSel = () => setSelected(new Set());
 
-  const acceptBatch = async () => {
-    const toRun = eligibleBatch.filter(({ row, field }) => selected.has(`${row.code}|${field}`));
-    if (!toRun.length) return;
-    setBusy(true);
-    let ok = 0;
-    try {
-      // chunks of 50
-      for (let i = 0; i < toRun.length; i += 50) {
-        const chunk = toRun.slice(i, i + 50);
-        await Promise.all(chunk.map(({ row, field }) => accept(row, field).then(() => { ok++; }).catch(() => {})));
-      }
-      toast.success(`${ok} sugestões aceites`);
-      clearSel();
-      await load();
-    } finally {
-      setBusy(false);
+  const undoReject = (row: LocationInference) =>
+    restore.mutate(row.farmer_id, {
+      onSuccess: () => toast.success("Recusa anulada"),
+      onError: (e) => toast.error("Erro", { description: getErrorMessage(e) }),
+    });
+
+  const openEdit = (row: LocationInference) => {
+    setEditing(row);
+    setEditProvince(row.province_id);
+    setEditMunicipality(row.municipality_id);
+    setEditEca(row.suggestion?.eca_id ?? "");
+  };
+
+  const saveEdit = () => {
+    if (!editing || !editMunicipality || !editEca) return;
+    assign.mutate(
+      { farmerId: editing.farmer_id, municipalityId: editMunicipality, ecaId: editEca },
+      {
+        onSuccess: () => {
+          toast.success("Localização actualizada");
+          setEditing(null);
+        },
+        onError: (e) => toast.error("Erro ao gravar", { description: getErrorMessage(e) }),
+      },
+    );
+  };
+
+  const actions = (row: LocationInference, compact: boolean) => {
+    if (!canUpdate) return null;
+    if (row.rejected) {
+      return (
+        <Button size="sm" variant={compact ? "ghost" : "outline"} onClick={() => undoReject(row)} disabled={busy} title="Anular recusa">
+          <RotateCcw className="h-4 w-4" />
+          {!compact && <span className="ml-1">Anular recusa</span>}
+        </Button>
+      );
     }
+    return (
+      <>
+        {row.suggestion && (
+          <>
+            <Button size="sm" variant={compact ? "ghost" : "outline"} className="text-success" onClick={() => acceptOne(row)} disabled={busy} title="Aceitar" aria-label={`Aceitar sugestão para ${row.code}`}>
+              <CheckCircle2 className="h-4 w-4" />
+              {!compact && <span className="ml-1">Aceitar</span>}
+            </Button>
+            <Button size="sm" variant={compact ? "ghost" : "outline"} className="text-destructive" onClick={() => setRejecting(row)} disabled={busy} title="Recusar" aria-label={`Recusar sugestão para ${row.code}`}>
+              <XCircle className="h-4 w-4" />
+              {!compact && <span className="ml-1">Recusar</span>}
+            </Button>
+          </>
+        )}
+        <Button size="sm" variant={compact ? "ghost" : "outline"} onClick={() => openEdit(row)} disabled={busy} title="Escolher a ECA" aria-label={`Escolher ECA para ${row.code}`}>
+          <Pencil className="h-4 w-4" />
+        </Button>
+      </>
+    );
   };
-
-  /* ───────── render ───────── */
-
-  const editMunicipalitiesForProvince = municipalities.filter(
-    (m) => provinces.find((p) => p.id === m.province_id)?.name === editProvince
-  );
-  const editSchoolsForMunicipality = schools.filter((s) => {
-    const muni = municipalities.find((m) => m.id === s.municipality_id);
-    return muni?.name === editMunicipality;
-  });
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Revisão de Inferências"
-        description="Confirme, recuse ou edite as sugestões automáticas para província, município e ECA"
+        description="Agricultores sem ECA: confirme, recuse ou corrija as sugestões calculadas pela API"
         icon={Sparkles}
         actions={
-          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-            <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} /> Recarregar
+          <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
+            <RefreshCw className={`mr-2 h-4 w-4 ${isFetching ? "animate-spin" : ""}`} /> Actualizar
           </Button>
         }
       />
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Card><CardHeader className="pb-2"><CardTitle className="text-xs text-muted-foreground">Campos pendentes</CardTitle></CardHeader><CardContent className="text-2xl font-bold">{stats.pending}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-xs text-muted-foreground">Com sugestão</CardTitle></CardHeader><CardContent className="text-2xl font-bold">{stats.withSuggestion}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-xs text-muted-foreground">Alta confiança (≥75)</CardTitle></CardHeader><CardContent className="text-2xl font-bold text-success">{stats.highConf}</CardContent></Card>
-        <Card><CardHeader className="pb-2"><CardTitle className="text-xs text-muted-foreground">Recusados</CardTitle></CardHeader><CardContent className="text-2xl font-bold">{stats.rejected}</CardContent></Card>
+        {[
+          { label: "Sem ECA (pendentes)", value: stats?.pending },
+          { label: "Com sugestão", value: stats?.with_suggestion },
+          { label: `Confiança alta (≥${minBatch}%)`, value: stats?.high_confidence, cls: "text-success" },
+          { label: "Recusadas", value: stats?.rejected },
+        ].map((k) => (
+          <Card key={k.label}>
+            <CardHeader className="pb-2"><CardTitle className="text-xs text-muted-foreground">{k.label}</CardTitle></CardHeader>
+            <CardContent className={`text-2xl font-bold tabular-nums ${k.cls ?? ""}`}>{k.value?.toLocaleString("pt-AO") ?? "—"}</CardContent>
+          </Card>
+        ))}
       </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Filtros</CardTitle>
-        </CardHeader>
-        <CardContent className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+        <CardContent className="grid gap-4 p-4 md:grid-cols-2 lg:grid-cols-4">
           <div className="space-y-1.5">
-            <Label className="text-xs">Pesquisa</Label>
+            <Label htmlFor="inf-search" className="text-xs">Pesquisa</Label>
             <div className="relative">
               <Search className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
-              <Input className="pl-8" placeholder="Nome ou código" value={search} onChange={(e) => setSearch(e.target.value)} />
+              <Input id="inf-search" className="pl-8" placeholder="Nome, código ou telefone" value={search} onChange={(e) => resetPage(setSearch)(e.target.value)} />
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs">Tipo de inferência</Label>
-            <Select value={fieldFilter} onValueChange={(v) => setFieldFilter(v as any)}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
+            <Label className="text-xs">Província</Label>
+            <Select value={provinceId} onValueChange={resetPage(setProvinceId)}>
+              <SelectTrigger aria-label="Província"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">Todos</SelectItem>
-                <SelectItem value="province">Província</SelectItem>
-                <SelectItem value="municipality">Município</SelectItem>
-                <SelectItem value="school">ECA</SelectItem>
+                <SelectItem value="all">Todas</SelectItem>
+                {(data?.provinces ?? []).map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-xs">Província</Label>
-            <Select value={provinceFilter} onValueChange={setProvinceFilter}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
+            <Label className="text-xs">Sugestão</Label>
+            <Select value={withSuggestion} onValueChange={(v) => resetPage(setWithSuggestion)(v as LocationInferenceFilters["withSuggestion"])}>
+              <SelectTrigger aria-label="Sugestão"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">Todas</SelectItem>
-                {provinces.map((p) => <SelectItem key={p.id} value={p.name}>{p.name}</SelectItem>)}
+                <SelectItem value="yes">Com sugestão</SelectItem>
+                <SelectItem value="no">Sem sugestão</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1.5">
             <Label className="text-xs">Confiança mínima: {minConfidence}%</Label>
-            <Slider value={[minConfidence]} onValueChange={(v) => setMinConfidence(v[0])} min={0} max={100} step={5} />
+            <Slider value={[minConfidence]} onValueChange={(v) => resetPage(setMinConfidence)(v[0])} min={0} max={100} step={5} aria-label="Confiança mínima" />
           </div>
           <div className="flex items-center gap-2 md:col-span-2 lg:col-span-4">
-            <Switch id="showRejected" checked={showRejected} onCheckedChange={setShowRejected} />
-            <Label htmlFor="showRejected" className="text-sm">Mostrar casos recusados</Label>
+            <Switch id="inf-rejected" checked={includeRejected} onCheckedChange={resetPage(setIncludeRejected)} />
+            <Label htmlFor="inf-rejected" className="text-sm">Mostrar sugestões recusadas</Label>
           </div>
         </CardContent>
       </Card>
 
-      {selected.size > 0 && (
-        <div className="flex items-center justify-between rounded-lg border bg-primary/5 px-4 py-3">
-          <div className="text-sm">
-            <strong>{selected.size}</strong> sugestões seleccionadas (apenas com confiança ≥ 75%)
-          </div>
+      {canUpdate && (selected.size > 0 || (data?.meta.batch_eligible ?? 0) > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-primary/5 px-4 py-3 text-sm">
+          <span>
+            {selected.size > 0
+              ? <><strong>{selected.size}</strong> sugestões seleccionadas</>
+              : <><strong>{data?.meta.batch_eligible}</strong> sugestões com confiança ≥ {minBatch}% nos filtros actuais</>}
+          </span>
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" onClick={clearSel}>Limpar</Button>
-            <Button size="sm" onClick={acceptBatch} disabled={busy}>
-              {busy ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <CheckCheck className="h-4 w-4 mr-2" />}
-              Aceitar seleccionadas
-            </Button>
+            {selected.size > 0 ? (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setSelected(new Set())}>Limpar</Button>
+                <Button size="sm" disabled={busy} onClick={() => runAccept({ farmer_ids: [...selected] }, "sugestões aceites")}>
+                  {accept.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCheck className="mr-2 h-4 w-4" />}
+                  Aceitar seleccionadas
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmAll(true)}>
+                <CheckCheck className="mr-2 h-4 w-4" /> Aceitar todas as de confiança alta
+              </Button>
+            )}
           </div>
         </div>
       )}
 
-      {eligibleBatch.length > 0 && selected.size === 0 && (
-        <div className="text-xs text-muted-foreground">
-          <button className="underline" onClick={selectAll}>Seleccionar todas as {eligibleBatch.length} sugestões elegíveis para lote</button>
-        </div>
+      {error && (
+        <Alert variant="destructive"><AlertDescription>{getErrorMessage(error)}</AlertDescription></Alert>
       )}
 
       <Card>
         <CardContent className="p-0">
-          {loading ? (
-            <div className="p-8 text-center text-muted-foreground"><Loader2 className="h-6 w-6 animate-spin mx-auto" /></div>
-          ) : filtered.length === 0 ? (
-            <EmptyState icon={CheckCircle2} title="Nada para rever" description="Não há casos pendentes com os filtros actuais." />
+          {isLoading ? (
+            <div className="p-8 text-center text-muted-foreground"><Loader2 className="mx-auto h-6 w-6 animate-spin" /></div>
+          ) : rows.length === 0 ? (
+            <EmptyState icon={CheckCircle2} title="Nada para rever" description="Não há agricultores sem ECA com os filtros actuais." />
           ) : (
             <TooltipProvider>
-              {/* Desktop */}
-              <div className="hidden md:block overflow-x-auto">
+              <div className="hidden overflow-x-auto md:block">
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead className="w-8" />
+                      {canUpdate && (
+                        <TableHead className="w-8">
+                          <Checkbox
+                            aria-label="Seleccionar as elegíveis desta página"
+                            checked={eligibleOnPage.length > 0 && eligibleOnPage.every((r) => selected.has(r.farmer_id))}
+                            onCheckedChange={(v) => setSelected(v ? new Set(eligibleOnPage.map((r) => r.farmer_id)) : new Set())}
+                            disabled={eligibleOnPage.length === 0}
+                          />
+                        </TableHead>
+                      )}
                       <TableHead>Agricultor</TableHead>
                       <TableHead>Localização actual</TableHead>
-                      <TableHead>Campo</TableHead>
-                      <TableHead>Sugestão</TableHead>
+                      <TableHead>ECA sugerida</TableHead>
                       <TableHead className="text-right">Acções</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {filtered.flatMap((r) =>
-                      r.missing.map((field) => {
-                        const s = r.suggestions[field];
-                        const key = `${r.code}|${field}`;
-                        const isRejected = rejected.has(key);
-                        const eligible = s && s.confidence >= 75;
-                        return (
-                          <TableRow key={key} className={isRejected ? "opacity-50" : ""}>
+                    {rows.map((r) => {
+                      const eligible = !r.rejected && (r.suggestion?.confidence ?? 0) >= minBatch;
+                      return (
+                        <TableRow key={r.farmer_id} className={r.rejected ? "opacity-60" : ""}>
+                          {canUpdate && (
                             <TableCell>
                               {eligible && (
-                                <Checkbox
-                                  checked={selected.has(key)}
-                                  onCheckedChange={() => toggleSelect(key)}
-                                  disabled={isRejected}
-                                />
+                                <Checkbox aria-label={`Seleccionar ${r.code}`} checked={selected.has(r.farmer_id)} onCheckedChange={() => toggle(r.farmer_id)} />
                               )}
                             </TableCell>
-                            <TableCell>
-                              <div className="font-medium">{r.full_name}</div>
-                              <div className="text-xs text-muted-foreground">
-                                <Link to={`/agricultor/${r.code}`} className="hover:underline inline-flex items-center gap-1">
-                                  {r.code} <ExternalLink className="h-3 w-3" />
-                                </Link>
-                                {r.phone && <> • {r.phone}</>}
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-xs">
-                              <div>{isMissing(r.province) ? <Badge variant="outline" className="text-warning border-warning/30">Província em falta</Badge> : r.province}</div>
-                              <div>{isMissing(r.municipality) ? <Badge variant="outline" className="text-warning border-warning/30">Município em falta</Badge> : r.municipality}</div>
-                              <div>{isMissing(r.school) ? <Badge variant="outline" className="text-warning border-warning/30">ECA em falta</Badge> : r.school}</div>
-                            </TableCell>
-                            <TableCell><Badge variant="outline">{FIELD_LABEL[field]}</Badge></TableCell>
-                            <TableCell>
-                              {s ? (
-                                <Tooltip>
-                                  <TooltipTrigger asChild>
-                                    <div className="cursor-help">
-                                      <div className="font-medium">{s.value}</div>
-                                      <div className="flex items-center gap-2 mt-1">
-                                        <Badge variant="outline" className={confidenceBadge(s.confidence)}>{s.confidence}%</Badge>
-                                        <span className="text-xs text-muted-foreground">{SOURCE_LABEL[s.source] ?? s.source}</span>
-                                      </div>
-                                    </div>
-                                  </TooltipTrigger>
-                                  <TooltipContent className="max-w-xs">
-                                    <div className="space-y-1 text-xs">
-                                      {s.votes != null && <div>{s.votes}/{s.total_neighbors ?? "?"} votos • dist mínima {s.min_phone_distance}</div>}
-                                      {s.alternatives && s.alternatives.length > 0 && (
-                                        <div>
-                                          <div className="font-semibold mt-1">Alternativas:</div>
-                                          {s.alternatives.slice(0, 3).map((a, i) => (
-                                            <div key={i}>• {a.school ?? a.municipality ?? a.province} {a.votes != null && `(${a.votes} votos)`}</div>
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-                                  </TooltipContent>
-                                </Tooltip>
-                              ) : (
-                                <span className="text-xs text-muted-foreground italic">Sem sugestão automática</span>
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              <div className="flex justify-end gap-1">
-                                {isRejected ? (
-                                  <Badge variant="outline" className="text-muted-foreground">Recusado</Badge>
-                                ) : (
-                                  <>
-                                    {s && (
-                                      <>
-                                        <Button size="sm" variant="ghost" className="h-8 text-success hover:bg-success/10" onClick={() => accept(r, field)} disabled={busy} title="Aceitar">
-                                          <CheckCircle2 className="h-4 w-4" />
-                                        </Button>
-                                        <Button size="sm" variant="ghost" className="h-8 text-destructive hover:bg-destructive/10" onClick={() => reject(r, field)} disabled={busy} title="Recusar">
-                                          <XCircle className="h-4 w-4" />
-                                        </Button>
-                                      </>
-                                    )}
-                                    <Button size="sm" variant="ghost" className="h-8" onClick={() => openEdit(r)} disabled={busy} title="Editar manualmente">
-                                      <Pencil className="h-4 w-4" />
-                                    </Button>
-                                  </>
-                                )}
-                              </div>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })
-                    )}
+                          )}
+                          <TableCell>
+                            <div className="font-medium">{r.full_name}</div>
+                            <div className="text-xs text-muted-foreground">
+                              <Link to={`/agricultor/${r.code}`} className="inline-flex items-center gap-1 hover:underline">
+                                {r.code} <ExternalLink className="h-3 w-3" />
+                              </Link>
+                              {r.phone && <> • {r.phone}</>}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs">
+                            <div>{r.province}</div>
+                            <div>{r.municipality}</div>
+                            <Badge variant="outline" className="border-warning/30 text-warning">ECA em falta</Badge>
+                          </TableCell>
+                          <TableCell>
+                            <SuggestionCell row={r} />
+                            {r.rejected && <Badge variant="outline" className="mt-1 text-muted-foreground">Recusada</Badge>}
+                          </TableCell>
+                          <TableCell><div className="flex justify-end gap-1">{actions(r, true)}</div></TableCell>
+                        </TableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </div>
 
-              {/* Mobile */}
-              <div className="md:hidden divide-y">
-                {filtered.flatMap((r) =>
-                  r.missing.map((field) => {
-                    const s = r.suggestions[field];
-                    const key = `${r.code}|${field}`;
-                    const isRejected = rejected.has(key);
-                    return (
-                      <div key={key} className={`p-4 space-y-2 ${isRejected ? "opacity-50" : ""}`}>
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="font-medium">{r.full_name}</div>
-                            <div className="text-xs text-muted-foreground">{r.code}{r.phone && ` • ${r.phone}`}</div>
-                          </div>
-                          <Badge variant="outline">{FIELD_LABEL[field]}</Badge>
-                        </div>
-                        {s ? (
-                          <div className="text-sm">
-                            <strong>{s.value}</strong>
-                            <div className="flex items-center gap-2 mt-1">
-                              <Badge variant="outline" className={confidenceBadge(s.confidence)}>{s.confidence}%</Badge>
-                              <span className="text-xs text-muted-foreground">{SOURCE_LABEL[s.source] ?? s.source}</span>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="text-xs text-muted-foreground italic">Sem sugestão automática</div>
-                        )}
-                        <div className="flex gap-2 pt-1">
-                          {!isRejected && s && (
-                            <>
-                              <Button size="sm" variant="outline" className="flex-1 text-success border-success/30" onClick={() => accept(r, field)} disabled={busy}>
-                                <CheckCircle2 className="h-4 w-4 mr-1" /> Aceitar
-                              </Button>
-                              <Button size="sm" variant="outline" className="flex-1 text-destructive border-destructive/30" onClick={() => reject(r, field)} disabled={busy}>
-                                <XCircle className="h-4 w-4 mr-1" /> Recusar
-                              </Button>
-                            </>
-                          )}
-                          <Button size="sm" variant="outline" onClick={() => openEdit(r)} disabled={busy}>
-                            <Pencil className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
+              <div className="divide-y md:hidden">
+                {rows.map((r) => (
+                  <div key={r.farmer_id} className={`space-y-2 p-4 ${r.rejected ? "opacity-60" : ""}`}>
+                    <div>
+                      <div className="font-medium">{r.full_name}</div>
+                      <div className="text-xs text-muted-foreground">{r.code}{r.phone && ` • ${r.phone}`} • {r.municipality}, {r.province}</div>
+                    </div>
+                    <SuggestionCell row={r} />
+                    <div className="flex flex-wrap gap-2 pt-1">{actions(r, false)}</div>
+                  </div>
+                ))}
               </div>
             </TooltipProvider>
           )}
         </CardContent>
       </Card>
 
-      {/* Edit Dialog */}
-      <Dialog open={!!editFarmer} onOpenChange={(o) => !o && setEditFarmer(null)}>
+      <ListPager meta={data?.meta} onPageChange={(p) => { setPage(p); setSelected(new Set()); }} loading={isFetching && !isLoading} />
+
+      <Dialog open={confirmAll} onOpenChange={setConfirmAll}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Editar localização</DialogTitle>
-            <DialogDescription>{editFarmer?.full_name} ({editFarmer?.code})</DialogDescription>
+            <DialogTitle>Aceitar sugestões de confiança alta</DialogTitle>
+            <DialogDescription>
+              Vai atribuir a ECA sugerida a todos os agricultores com confiança ≥ {minBatch}% no seu âmbito (excepto as
+              recusadas). A API recalcula cada sugestão antes de gravar e regista tudo na auditoria.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmAll(false)}>Cancelar</Button>
+            <Button onClick={() => runAccept({ all_eligible: true }, "sugestões aceites")} disabled={busy}>
+              {accept.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Aceitar
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!rejecting} onOpenChange={(o) => !o && setRejecting(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Recusar sugestão</DialogTitle>
+            <DialogDescription>
+              {rejecting?.full_name} ({rejecting?.code}): {rejecting?.suggestion?.eca}. Se a sugestão mudar, volta a aparecer.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="inf-notes">Motivo (opcional)</Label>
+            <Input id="inf-notes" value={rejectNotes} maxLength={500} onChange={(e) => setRejectNotes(e.target.value)} />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRejecting(null)}>Cancelar</Button>
+            <Button variant="destructive" onClick={confirmReject} disabled={busy}>
+              {reject.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Recusar
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Escolher a ECA</DialogTitle>
+            <DialogDescription>{editing?.full_name} ({editing?.code})</DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
-            <div>
+            <div className="space-y-1.5">
               <Label>Província</Label>
-              <Select value={editProvince} onValueChange={(v) => { setEditProvince(v); setEditMunicipality(""); setEditSchool(""); }}>
-                <SelectTrigger><SelectValue placeholder="Seleccionar" /></SelectTrigger>
+              <Select value={editProvince} onValueChange={(v) => { setEditProvince(v); setEditMunicipality(""); setEditEca(""); }}>
+                <SelectTrigger aria-label="Província do agricultor"><SelectValue placeholder="Seleccionar" /></SelectTrigger>
                 <SelectContent>
-                  {provinces.map((p) => <SelectItem key={p.id} value={p.name}>{p.name}</SelectItem>)}
+                  {(provinceOptions.data ?? []).map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
-            <div>
+            <div className="space-y-1.5">
               <Label>Município</Label>
-              <Select value={editMunicipality} onValueChange={(v) => { setEditMunicipality(v); setEditSchool(""); }} disabled={!editProvince}>
-                <SelectTrigger><SelectValue placeholder={editProvince ? "Seleccionar" : "Escolha a província"} /></SelectTrigger>
+              <Select value={editMunicipality} onValueChange={(v) => { setEditMunicipality(v); setEditEca(""); }} disabled={!editProvince}>
+                <SelectTrigger aria-label="Município do agricultor"><SelectValue placeholder={editProvince ? "Seleccionar" : "Escolha a província"} /></SelectTrigger>
                 <SelectContent>
-                  {editMunicipalitiesForProvince.map((m) => <SelectItem key={m.id} value={m.name}>{m.name}</SelectItem>)}
+                  {(municipalityOptions.data ?? []).map((m) => <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
-            <div>
+            <div className="space-y-1.5">
               <Label>ECA</Label>
-              <Select value={editSchool} onValueChange={setEditSchool} disabled={!editMunicipality}>
-                <SelectTrigger><SelectValue placeholder={editMunicipality ? "Seleccionar" : "Escolha o município"} /></SelectTrigger>
+              <Select value={editEca} onValueChange={setEditEca} disabled={!editMunicipality}>
+                <SelectTrigger aria-label="ECA do agricultor"><SelectValue placeholder={editMunicipality ? "Seleccionar" : "Escolha o município"} /></SelectTrigger>
                 <SelectContent>
-                  {editSchoolsForMunicipality.map((s) => <SelectItem key={s.id} value={s.name}>{s.name}</SelectItem>)}
+                  {editEcas.map((e) => <SelectItem key={e.id} value={e.id}>{e.name}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditFarmer(null)}>Cancelar</Button>
-            <Button onClick={saveEdit} disabled={busy}>
-              {busy && <Loader2 className="h-4 w-4 animate-spin mr-2" />}Gravar
+            <Button variant="outline" onClick={() => setEditing(null)}>Cancelar</Button>
+            <Button onClick={saveEdit} disabled={busy || !editMunicipality || !editEca}>
+              {assign.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Gravar
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -1,3 +1,4 @@
+import { LIVE } from "@/components/fornecedores/keys";
 import { useState, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle, XCircle, Clock, Search, Building2, Mail, Phone, MapPin, ShieldCheck, ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
@@ -59,6 +60,7 @@ const Mosap3PayFornecedoresPendentes = () => {
 
   // Conjunto completo — só para os contadores (Pendentes/Ativos/Inativos).
   const suppliersQuery = useQuery({
+    ...LIVE,
     enabled: isAdmin,
     queryKey: ["admin", "suppliers", "all"],
     queryFn: async () => {

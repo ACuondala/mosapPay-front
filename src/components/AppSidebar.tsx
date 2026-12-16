@@ -5,7 +5,6 @@ import {
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
-  SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
@@ -18,10 +17,10 @@ import { navItems, type NavItem } from "./AppNavbar";
 import { useAuth } from "@/hooks/useAuth";
 import { visibleNavItems } from "@/lib/navAccess";
 import { usePatecPendingCount } from "@/hooks/usePatecPendingCount";
-import { mosapLogo, LOGO_SIZES } from "@/config/brand";
+import SidebarBrand from "./SidebarBrand";
 import { ChevronDown } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { useEffect, useState } from "react";
+import { useCollapsedMenus } from "@/hooks/useCollapsedMenus";
 
 // Group nav items into logical sections
 const SECTION_MAP: Record<string, string> = {
@@ -41,35 +40,13 @@ const SECTION_MAP: Record<string, string> = {
 
 const SECTION_ORDER = ["Visão geral", "Operação", "Incentivos", "Comercial", "Sistema"];
 
-// Persist which sections / submenus the user minimised
-const COLLAPSE_STORAGE_KEY = "sidebar-collapsed-menus";
-
-const loadCollapsed = (): Record<string, boolean> => {
-  try {
-    return JSON.parse(localStorage.getItem(COLLAPSE_STORAGE_KEY) || "{}");
-  } catch {
-    return {};
-  }
-};
-
 const AppSidebar = () => {
   const location = useLocation();
   const { state } = useSidebar();
   const collapsed = state === "collapsed";
   const { user, roles, isAdmin, hasPermission } = useAuth();
   const { data: patecPending = 0 } = usePatecPendingCount();
-  const [collapsedMenus, setCollapsedMenus] = useState<Record<string, boolean>>(loadCollapsed);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(collapsedMenus));
-    } catch {
-      // storage unavailable — state just won't persist
-    }
-  }, [collapsedMenus]);
-
-  const isMenuOpen = (key: string) => !collapsedMenus[key];
-  const setMenuOpen = (key: string, open: boolean) => setCollapsedMenus((prev) => ({ ...prev, [key]: !open }));
+  const { isMenuOpen, setMenuOpen } = useCollapsedMenus("sidebar-collapsed-menus");
 
   const visible = user ? visibleNavItems(navItems, { isAdmin, roles, hasPermission }) : navItems;
 
@@ -89,28 +66,7 @@ const AppSidebar = () => {
       collapsible="icon"
       className="border-r border-sidebar-border/70 [&_[data-sidebar=sidebar]]:bg-gradient-to-b [&_[data-sidebar=sidebar]]:from-sidebar [&_[data-sidebar=sidebar]]:to-[hsl(152_34%_8%)]"
     >
-      <SidebarHeader className="h-14 shrink-0 justify-center border-b border-sidebar-border/70 py-0">
-        <Link
-          to="/"
-          className="flex items-center gap-2.5 px-2 py-1 rounded-xl transition-colors duration-200 hover:bg-sidebar-accent/60 group/logo"
-        >
-          <div
-            className={`${LOGO_SIZES.sidebar.container} flex-shrink-0 rounded-xl bg-white/95 ring-1 ring-white/10 flex items-center justify-center overflow-hidden shadow-glow-green transition-all duration-200 group-hover/logo:scale-105 ${isActivePath("/") ? "ring-2 ring-sidebar-primary/50" : ""}`}
-          >
-            <img
-              src={mosapLogo}
-              alt="MOSAP3"
-              className={`${LOGO_SIZES.sidebar.image} object-contain transition-transform duration-200 group-hover/logo:scale-[1.08]`}
-            />
-          </div>
-          {!collapsed && (
-            <div className="flex flex-col leading-tight">
-              <span className="font-heading font-bold text-base text-sidebar-primary">MOSAP3</span>
-              <span className="text-[10px] text-sidebar-foreground/60">Projecto Mosap3</span>
-            </div>
-          )}
-        </Link>
-      </SidebarHeader>
+      <SidebarBrand to="/" title="MOSAP3" subtitle="Projecto Mosap3" active={!!isActivePath("/")} />
 
       <SidebarContent className="gap-0">
         {SECTION_ORDER.filter((s) => grouped[s]?.length).map((section) => {

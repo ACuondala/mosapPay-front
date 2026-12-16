@@ -34,7 +34,6 @@ import {
   Wand2,
   AlertTriangle,
   Sparkles,
-  ShieldCheck,
   TrendingUp,
 } from "lucide-react";
 import { mosapLogo, LOGO_SIZES } from "@/config/brand";
@@ -109,7 +108,6 @@ export const navItems: NavItem[] = [
     children: [
       { label: "Dashboard", path: "/mosap3pay", icon: CreditCard },
       { label: "Fornecedores", path: "/mosap3pay/fornecedores", icon: Store, separatorBefore: true },
-      { label: "Aprovação de Fornecedores", path: "/mosap3pay/fornecedores/aprovacoes", icon: ShieldCheck, allowedRoles: ["admin"] },
       { label: "Stock", path: "/mosap3pay/stock", icon: Package },
       //{ label: "Terminal POS", path: "/mosap3pay/pos", icon: Monitor, separatorBefore: true },
       { label: "Vendas", path: "/mosap3pay/vendas", icon: ShoppingCart },

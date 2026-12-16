@@ -23,13 +23,14 @@ import {
   useUpsertPriceAlertReview,
   useDeletePriceAlertReview,
   useBatchUpsertPriceAlertReview,
+  useNotifyPriceAlerts,
+  usePriceHistory,
   type PriceAlertRow,
   type PriceAlertReview,
 } from "@/hooks/usePriceAnalysis";
 import { toast } from "sonner";
 import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContainer, ReferenceLine, Legend } from "recharts";
-import { api } from "@/integrations/api/client";
-import { useQuery } from "@tanstack/react-query";
+import { getErrorMessage } from "@/integrations/api/client";
 import { usePatecCatalogIndex } from "@/hooks/usePatecCatalogIndex";
 
 const SEVERITY_LABELS = {
@@ -174,22 +175,13 @@ export default function Mosap3PayAnalisePrecos() {
     return () => io.disconnect();
   }, [hasMore, filtered.length]);
 
-  // Dispatch in-app notifications for high-severity alerts (dedupe 24h in DB)
-  const [dispatching, setDispatching] = useState(false);
+  // Notificações dos alertas altos: a API escolhe os destinatários e evita repetir em 24h.
+  const notify = useNotifyPriceAlerts();
+  const dispatching = notify.isPending;
   const autoDispatchedRef = useRef(false);
   const dispatchNotifications = async (silent = false) => {
-    setDispatching(true);
     try {
-      const res = await api.post<{ data: any[] }>("/rpc/invoke", {
-        name: "dispatch_price_alert_notifications",
-        params: {
-          p_min_suppliers: minSuppliers,
-          p_high_pct: highPct,
-          p_medium_pct: mediumPct,
-          p_dedupe_hours: 24,
-        },
-      });
-      const row = Array.isArray(res.data) ? res.data[0] : res.data;
+      const row = await notify.mutateAsync({ minSuppliers, highPct, mediumPct });
       const created = row?.notifications_created ?? 0;
       const evaluated = row?.alerts_evaluated ?? 0;
       const skipped = row?.alerts_skipped ?? 0;
@@ -202,10 +194,8 @@ export default function Mosap3PayAnalisePrecos() {
           toast.info(`Todos os ${evaluated} alertas já foram notificados nas últimas 24h.`);
         }
       }
-    } catch (e: any) {
-      if (!silent) toast.error(e?.message || "Falha ao enviar notificações");
-    } finally {
-      setDispatching(false);
+    } catch (e) {
+      if (!silent) toast.error(getErrorMessage(e));
     }
   };
 
@@ -223,7 +213,7 @@ export default function Mosap3PayAnalisePrecos() {
     <div className="space-y-6">
       <PageHeader
         title="Análise de Preços"
-        description="Detecte preços anormais e variações abruptas dos produtos dos fornecedores comparativamente à média de mercado."
+        description="Compara o preço de cada produto com o de todos os fornecedores que o vendem (mesmo nome e unidade) e acompanha as alterações de preço."
         icon={TrendingUp}
       />
 
@@ -322,7 +312,7 @@ export default function Mosap3PayAnalisePrecos() {
                   <SelectItem value="desactualizado">Revisão desactualizada</SelectItem>
                 </SelectContent>
               </Select>
-              <Select value={patecFilter} onValueChange={(v: any) => setPatecFilter(v)}>
+              <Select value={patecFilter} onValueChange={(v) => setPatecFilter(v as typeof patecFilter)}>
                 <SelectTrigger><SelectValue placeholder="Filtro PATEC" /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="todos">Todos (PATEC)</SelectItem>
@@ -555,8 +545,8 @@ export default function Mosap3PayAnalisePrecos() {
                       <TableCell>{r.supplier_name}</TableCell>
                       <TableCell className="text-right font-mono text-muted-foreground">{formatKz(r.previous_price)}</TableCell>
                       <TableCell className="text-right font-mono">{formatKz(r.new_price)}</TableCell>
-                      <TableCell className={`text-right font-semibold ${r.change_pct > 0 ? "text-destructive" : "text-info"}`}>
-                        {fmtPct(r.change_pct)}
+                      <TableCell className={`text-right font-semibold ${(r.change_pct ?? 0) > 0 ? "text-destructive" : "text-info"}`}>
+                        {fmtPct(r.change_pct ?? 0)}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground max-w-[260px] truncate" title={r.reason ?? ""}>{r.reason ?? "—"}</TableCell>
                     </TableRow>
@@ -608,14 +598,12 @@ function ReviewAlertDialog({
     try {
       await upsert.mutateAsync({
         product_id: product.product_id,
-        supplier_id: product.supplier_id,
-        reviewed_price: Number(product.current_price),
         notes: notes.trim() || null,
       });
       toast.success("Alerta marcado como revisto.");
       onClose();
-    } catch (e: any) {
-      toast.error(e.message || "Não foi possível guardar a revisão.");
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -625,8 +613,8 @@ function ReviewAlertDialog({
       await remove.mutateAsync(existing.id);
       toast.success("Revisão removida. Alerta volta a pendente.");
       onClose();
-    } catch (e: any) {
-      toast.error(e.message || "Não foi possível remover a revisão.");
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -695,26 +683,17 @@ function PriceEvolutionDialog({
   onClose: () => void;
   marketAvg: number;
 }) {
-  const { data = [], isLoading } = useQuery({
-    queryKey: ["price-evolution", product?.product_id],
-    enabled: !!product,
-    queryFn: async () => {
-      if (!product) return [];
-      const res = await api.get<{ data: any[] }>("/product-price-history", {
-        product_id: product.product_id,
-        order_by: "created_at",
-        order_dir: "asc",
-        per_page: 9999,
-      });
-      const rows = (res.data ?? []).map((r: any) => ({
-        date: new Date(r.created_at).toLocaleDateString("pt-AO", { day: "2-digit", month: "2-digit" }),
-        preco: Number(r.new_price),
-      }));
-      // Garantir pelo menos o preço actual
-      if (product) rows.push({ date: "agora", preco: product.current_price });
-      return rows;
-    },
-  });
+  const { data: history = [], isLoading } = usePriceHistory(product?.product_id ?? null);
+  const data = useMemo(() => {
+    const fmt = (iso: string) => new Date(iso).toLocaleDateString("pt-AO", { day: "2-digit", month: "2-digit", year: "2-digit" });
+    const rows = history.map((r) => ({ date: fmt(r.created_at), preco: Number(r.new_price) }));
+    // Preço antes da primeira alteração registada (se não era 0).
+    if (history[0] && Number(history[0].previous_price) > 0) {
+      rows.unshift({ date: "início", preco: Number(history[0].previous_price) });
+    }
+    if (product) rows.push({ date: "agora", preco: product.current_price });
+    return rows;
+  }, [history, product]);
 
   return (
     <Dialog open={!!product} onOpenChange={(open) => !open && onClose()}>
@@ -744,6 +723,36 @@ function PriceEvolutionDialog({
                 </LineChart>
               </ResponsiveContainer>
             </div>
+            {history.length === 0 ? (
+              <p className="text-xs text-muted-foreground">Sem alterações de preço registadas para este produto.</p>
+            ) : (
+              <div className="max-h-48 overflow-y-auto rounded-md border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Data</TableHead>
+                      <TableHead className="text-right">Anterior</TableHead>
+                      <TableHead className="text-right">Novo</TableHead>
+                      <TableHead className="text-right">Variação</TableHead>
+                      <TableHead>Alterado por</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {[...history].reverse().map((h) => (
+                      <TableRow key={h.id}>
+                        <TableCell className="text-xs text-muted-foreground">{fmtDate(h.created_at)}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">{formatKz(h.previous_price, false)}</TableCell>
+                        <TableCell className="text-right font-mono text-xs">{formatKz(h.new_price, false)}</TableCell>
+                        <TableCell className={`text-right text-xs font-semibold ${(h.change_pct ?? 0) > 0 ? "text-destructive" : "text-info"}`}>
+                          {h.change_pct === null ? "1.º preço" : fmtPct(h.change_pct)}
+                        </TableCell>
+                        <TableCell className="text-xs">{h.created_by ?? "—"}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
           </div>
         )}
       </DialogContent>
@@ -771,18 +780,15 @@ function BatchReviewDialog({
 
   const handleSave = async () => {
     try {
-      const payload = items.map((row) => ({
-        product_id: row.product_id,
-        supplier_id: row.supplier_id,
-        reviewed_price: Number(row.current_price),
+      await batch.mutateAsync({
+        product_ids: items.map((row) => row.product_id),
         notes: notes.trim() || null,
-      }));
-      await batch.mutateAsync(payload);
+      });
       toast.success(`${items.length} alerta${items.length > 1 ? "s" : ""} marcado${items.length > 1 ? "s" : ""} como revisto${items.length > 1 ? "s" : ""}.`);
       onSuccess();
       onClose();
-    } catch (e: any) {
-      toast.error(e.message || "Não foi possível guardar as revisões.");
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     }
   };
 

@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import FingerprintCapture from "@/components/FingerprintCapture";
+import EcaCombobox from "@/components/EcaCombobox";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { saveFarmerOffline } from "@/lib/offlineDb";
 import { useToast } from "@/hooks/use-toast";
@@ -116,10 +117,18 @@ const FarmerRegistrationForm = ({ open, onOpenChange, editData }: Props) => {
   const { data: patecs = [] } = usePatecOptions(true);
 
   // ECAs da província, e do município escolhido quando a ECA já tem município.
+  // Sem município escolhido, o município aparece ao lado para distinguir nomes iguais.
   const schoolOptions = useMemo(() => {
     const ecas = provinceOptions.find((p) => p.id === formData.provincia)?.ecas ?? [];
-    return ecas.filter((e) => !formData.municipio || !e.municipality_id || e.municipality_id === formData.municipio);
-  }, [provinceOptions, formData.provincia, formData.municipio]);
+    const municipalityName = new Map(municipalityOptions.map((m) => [m.id, m.name]));
+    return ecas
+      .filter((e) => !formData.municipio || !e.municipality_id || e.municipality_id === formData.municipio)
+      .map((e) => ({
+        id: e.id,
+        name: e.name,
+        hint: !formData.municipio && e.municipality_id ? municipalityName.get(e.municipality_id) : undefined,
+      }));
+  }, [provinceOptions, municipalityOptions, formData.provincia, formData.municipio]);
 
   const reset = () => {
     setStep(1);
@@ -419,21 +428,14 @@ const FarmerRegistrationForm = ({ open, onOpenChange, editData }: Props) => {
               </div>
               <div className="space-y-2">
                 <Label>Escola de Campo</Label>
-                <Select
-                  value={formData.escolaCampo || "none"}
-                  onValueChange={(v) => updateField("escolaCampo", v === "none" ? "" : v)}
+                <EcaCombobox
+                  value={formData.escolaCampo}
+                  onChange={(id) => updateField("escolaCampo", id)}
+                  options={schoolOptions}
                   disabled={!formData.provincia}
-                >
-                  <SelectTrigger aria-invalid={!!errors.escolaCampo}>
-                    <SelectValue placeholder={schoolOptions.length === 0 ? "Sem escolas registadas" : "Selecionar"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">Sem escola</SelectItem>
-                    {schoolOptions.map((s) => (
-                      <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  disabledPlaceholder="Selecione a província primeiro"
+                  invalid={!!errors.escolaCampo}
+                />
                 <FieldError message={errors.escolaCampo} />
               </div>
             </div>

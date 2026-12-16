@@ -107,6 +107,13 @@ export interface PatecAssignTarget {
   eca_ids?: string[];
 }
 
+/** Nº de produtores visíveis por região (id => nº). Regiões sem produtores não vêm. */
+export interface PatecRegionCounts {
+  provinces: Record<string, number>;
+  municipalities: Record<string, number>;
+  ecas: Record<string, number>;
+}
+
 export interface PatecAssignResult {
   matched: number;
   assigned: number;
@@ -138,6 +145,10 @@ export const patecsApi = {
 
   async summary(provinceId?: string | null): Promise<PatecSummary> {
     return (await api.get<DataEnvelope<PatecSummary>>("/patecs/summary", { province_id: provinceId })).data;
+  },
+
+  async regions(): Promise<PatecRegionCounts> {
+    return (await api.get<DataEnvelope<PatecRegionCounts>>("/patecs/regions")).data;
   },
 
   async assign(patecId: string, target: PatecAssignTarget, seasonId?: string | null): Promise<PatecAssignResult> {

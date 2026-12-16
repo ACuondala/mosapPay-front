@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Clock, Loader2, ChevronLeft, ChevronRight } from "lucide-react";
 import { format } from "date-fns";
 import { useServerTableApi } from "@/hooks/useServerTableApi";
+import PageHeader from "@/components/PageHeader";
 
 interface Shift {
   id: string; status: string; opened_at: string; closed_at: string | null;
@@ -40,20 +41,21 @@ const FornecedorTurnos = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold font-heading flex items-center gap-2"><Clock className="h-6 w-6 text-primary" /> Turnos de Caixa</h1>
-          <p className="text-sm text-muted-foreground">Histórico de turnos abertos pelos vendedores nos terminais POS.</p>
-        </div>
-        <Select value={statusFilter} onValueChange={(v) => { setStatusFilter(v); setPage(1); }}>
-          <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Estado do turno" /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">Todos os turnos</SelectItem>
-            <SelectItem value="aberto">Aberto</SelectItem>
-            <SelectItem value="fechado">Fechado</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
+      <PageHeader
+        title="Turnos de Caixa"
+        description="Histórico de turnos abertos pelos vendedores nos terminais POS."
+        icon={Clock}
+        actions={
+          <Select value={statusFilter} onValueChange={(v) => { setStatusFilter(v); setPage(1); }}>
+            <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Estado do turno" /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Todos os turnos</SelectItem>
+              <SelectItem value="aberto">Aberto</SelectItem>
+              <SelectItem value="fechado">Fechado</SelectItem>
+            </SelectContent>
+          </Select>
+        }
+      />
 
       <Card className="p-0 overflow-hidden">
         {loading ? (

@@ -3,8 +3,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogD
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { api } from "@/integrations/api/client";
-import { useAuth } from "@/hooks/useAuth";
+import { api, getErrorMessage } from "@/integrations/api/client";
 import { toast } from "sonner";
 import type { Anomaly } from "@/hooks/useAnomalies";
 import { ANOMALY_LABELS } from "@/hooks/useAnomalies";
@@ -16,7 +15,6 @@ interface Props {
 }
 
 export function MarkFalsePositiveDialog({ anomaly, onClose, onResolved }: Props) {
-  const { user } = useAuth();
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -27,40 +25,21 @@ export function MarkFalsePositiveDialog({ anomaly, onClose, onResolved }: Props)
     }
     setSaving(true);
     try {
-      const payload = {
+      // Quem e quando vêm da sessão; a API grava a resolução e a auditoria.
+      await api.put("/anomaly-resolutions", {
         anomaly_type: anomaly.anomaly_type,
         anomaly_key: anomaly.anomaly_key,
         resolved_as: "falso_positivo",
         notes: notes.trim(),
-        resolved_by: user?.id,
-        resolved_at: new Date().toISOString(),
-      };
-      const existing = await api.get<{ data: { id: string }[] }>("/anomaly-resolution", {
-        anomaly_type: anomaly.anomaly_type,
-        anomaly_key: anomaly.anomaly_key,
-        per_page: 1,
-      });
-      const existingId = existing.data?.[0]?.id;
-      if (existingId) {
-        await api.patch(`/anomaly-resolution/${existingId}`, payload);
-      } else {
-        await api.post("/anomaly-resolution", payload);
-      }
-
-      await api.post("/audit-log", {
-        user_id: user?.id,
-        action: "anomalia_marcada_falso_positivo",
-        entity_type: "anomalia",
-        entity_id: anomaly.anomaly_key,
-        details: { anomaly_type: anomaly.anomaly_type, farmer_code: anomaly.farmer_code, notes: notes.trim() },
+        farmer_code: anomaly.farmer_code,
       });
 
       toast.success("Anomalia marcada como falso positivo.");
       setNotes("");
       onResolved();
       onClose();
-    } catch (e: any) {
-      toast.error(e?.message ?? "Erro ao marcar anomalia.");
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     } finally {
       setSaving(false);
     }

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, renderHook } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BrowserRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import Auth from "@/pages/Auth";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
@@ -40,26 +41,33 @@ function jsonResponse(status: number, body: unknown) {
 
 const fetchMock = vi.fn();
 
+let queryClient: QueryClient;
+
 function renderAuth() {
   return render(
-    <BrowserRouter>
-      <AuthProvider>
-        <Auth />
-      </AuthProvider>
-    </BrowserRouter>,
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <AuthProvider>
+          <Auth />
+        </AuthProvider>
+      </BrowserRouter>
+    </QueryClientProvider>,
   );
 }
 
 async function submitLogin(email: string, password: string) {
   await userEvent.type(screen.getByLabelText(/email/i), email);
   await userEvent.type(screen.getByLabelText(/^password/i), password);
-  fireEvent.click(screen.getByRole("button", { name: /^entrar$/i }));
+  fireEvent.click(screen.getByRole("button", { name: /^entrar( como fornecedor)?$/i }));
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Respostas "Once" que um teste não usou não passam para o seguinte.
+  fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   clearToken();
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 });
 
 describe("Login", () => {
@@ -75,20 +83,50 @@ describe("Login", () => {
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toMatch(/\/auth\/login$/);
-    expect(JSON.parse(init.body)).toEqual({ email: "joao@mosap3.test", password: "Senha@123", device_name: deviceName() });
+    expect(JSON.parse(init.body)).toEqual({ email: "joao@mosap3.test", password: "Senha@123", device_name: deviceName(), area: "backoffice" });
     expect(getToken()).toBe("1|abc");
     expect(getStoredUser()?.id).toBe("u1");
   });
 
-  it("fornecedor é encaminhado para o portal do fornecedor", async () => {
+  it("descarta a cache de antes do login, para os ecrãs pedirem dados novos", async () => {
+    queryClient.setQueryData(["suppliers", "list"], { data: [] });
     fetchMock.mockReturnValueOnce(jsonResponse(200, {
-      data: { access_token: "1|abc", token_type: "Bearer", expires_at: null, user: apiUser("fornecedor") },
+      data: { access_token: "1|abc", token_type: "Bearer", expires_at: null, user: apiUser("admin") },
     }));
 
     renderAuth();
     await submitLogin("joao@mosap3.test", "Senha@123");
 
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalled());
+    expect(queryClient.getQueryData(["suppliers", "list"])).toBeUndefined();
+  });
+
+  it("no separador Fornecedor pede a área do fornecedor e abre o portal", async () => {
+    fetchMock.mockReturnValueOnce(jsonResponse(200, {
+      data: { access_token: "1|abc", token_type: "Bearer", expires_at: null, user: apiUser("fornecedor") },
+    }));
+
+    renderAuth();
+    fireEvent.click(screen.getByRole("button", { name: /^fornecedor$/i }));
+    // O formulário troca com animação: espera pelo do fornecedor.
+    await screen.findByRole("button", { name: /^entrar como fornecedor$/i });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^entrar$/i })).toBeNull());
+    await submitLogin("joao@mosap3.test", "Senha@123");
+
     await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/fornecedor", { replace: true }));
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).area).toBe("fornecedor");
+  });
+
+  it("no separador Backoffice mostra a recusa da API para contas de fornecedor", async () => {
+    const message = 'Esta conta é de fornecedor ou vendedor: entre pelo separador "Fornecedor".';
+    fetchMock.mockReturnValueOnce(jsonResponse(403, { message, errors: { email: [message] } }));
+
+    renderAuth();
+    await submitLogin("fornecedor@mosap3.test", "teste123");
+
+    await waitFor(() => expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ description: message })));
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(getToken()).toBeNull();
   });
 
   it("mostra a mensagem da API quando as credenciais estão erradas", async () => {
@@ -109,7 +147,11 @@ describe("Login", () => {
 });
 
 describe("useAuth", () => {
-  const wrapper = ({ children }: { children: ReactNode }) => <AuthProvider>{children}</AuthProvider>;
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>{children}</AuthProvider>
+    </QueryClientProvider>
+  );
 
   it("sem token não chama a API e fica sem sessão", async () => {
     const { result } = renderHook(() => useAuth(), { wrapper });

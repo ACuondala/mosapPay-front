@@ -7,9 +7,8 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { TableRowsSkeleton, CardListSkeleton } from "@/components/ui/loading-skeletons";
 import { ErrorState } from "@/components/ui/error-state";
 import { useState, useEffect, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { api } from "@/integrations/api/client";
-import { useServerTableApi } from "@/hooks/useServerTableApi";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { transactionsApi, type Transaction, type TransactionFilters, type TopRow } from "@/integrations/api/transactions";
 import { useDebouncedValue } from "@/hooks/useServerTable";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
@@ -18,6 +17,8 @@ import {
 const PAGE_SIZE = 15;
 
 type SortKey = "recent" | "expensive" | "cheap";
+
+const fmtNum = (v: number) => (v || 0).toLocaleString("pt-AO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const fmtKz = (v: number) =>
   (v || 0).toLocaleString("pt-AO", { maximumFractionDigits: 0 }) + " Kz";
@@ -42,74 +43,41 @@ const Transacoes = () => {
   const minNum = useMemo(() => (debMin === "" ? null : Number(debMin)), [debMin]);
   const maxNum = useMemo(() => (debMax === "" ? null : Number(debMax)), [debMax]);
 
-  // Listas distintas para os Selects
-  const { data: empresas = [] } = useQuery({
-    queryKey: ["tx_empresas_distinct"],
+  // Opções dos Selects (empresas e produtos com transações visíveis)
+  const { data: options } = useQuery({
+    queryKey: ["tx_options"],
     staleTime: 10 * 60_000,
-    queryFn: async () => {
-      const res = await api.get<{ data: any[] }>("/farmer-transaction", { per_page: 2000 });
-      return Array.from(new Set((res.data || []).map((r: any) => r.empresa).filter(Boolean))).sort();
-    },
+    queryFn: () => transactionsApi.options(),
   });
-  const { data: produtos = [] } = useQuery({
-    queryKey: ["tx_produtos_distinct"],
-    staleTime: 10 * 60_000,
-    queryFn: async () => {
-      const res = await api.get<{ data: any[] }>("/farmer-transaction", { per_page: 5000 });
-      return Array.from(new Set((res.data || []).map((r: any) => r.product).filter(Boolean))).sort();
-    },
-  });
+  const empresas = options?.empresas ?? [];
+  const produtos = options?.products ?? [];
+
+  const filters: TransactionFilters = {
+    search: debSearch.trim() || undefined,
+    supplier_id: empresaFilter === "all" ? undefined : empresaFilter,
+    product: productFilter === "all" ? undefined : productFilter,
+    farmer: debFarmer.trim() || undefined,
+    min: minNum,
+    max: maxNum,
+  };
 
   // KPIs reactivos aos filtros
   const kpisQuery = useQuery({
-    queryKey: ["tx_kpis", debSearch, empresaFilter, productFilter, debFarmer, minNum, maxNum],
+    queryKey: ["tx_kpis", filters],
     staleTime: 30_000,
-    queryFn: async () => {
-      const res = await api.post<{
-        total_count: number;
-        total_volume_kz: number;
-        min_valor: number;
-        max_valor: number;
-        avg_valor: number;
-        top_products: Array<{ product: string; total_kz: number; count: number }>;
-        top_empresas: Array<{ empresa: string; total_kz: number; count: number }>;
-        top_products_by_count: Array<{ product: string; total_kz: number; count: number }>;
-        top_empresas_by_count: Array<{ empresa: string; total_kz: number; count: number }>;
-      }>("/farmer-transaction/kpis", {
-        search: debSearch || null,
-        empresa: empresaFilter === "all" ? null : empresaFilter,
-        product: productFilter === "all" ? null : productFilter,
-        farmer: debFarmer || null,
-        min: minNum,
-        max: maxNum,
-      });
-      return res;
-    },
+    queryFn: () => transactionsApi.summary(filters),
   });
   const kpis = kpisQuery.data;
 
-  // farmer_transactions não tem created_at — "recentes" ordena por transaction_date.
-  const sortMap: Record<SortKey, string> = {
-    recent: "transaction_date:desc",
-    expensive: "valor_num:desc",
-    cheap: "valor_num:asc",
-  };
-
-  const { rows, total, isLoading, isError, refetch, isFetching } = useServerTableApi<any>({
-    endpoint: "farmer-transaction",
-    page,
-    pageSize: PAGE_SIZE,
-    search: debSearch,
-    searchColumns: ["farmer_code", "empresa", "product"],
-    filters: {
-      empresa: empresaFilter,
-      product: productFilter,
-      valor_num_gte: minNum ?? undefined,
-      valor_num_lte: maxNum ?? undefined,
-      farmer_query: debFarmer.trim() || undefined,
-    },
-    sort: sortMap[sortKey],
+  const listQuery = useQuery({
+    queryKey: ["tx_list", filters, sortKey, page],
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+    queryFn: () => transactionsApi.list({ ...filters, sort: sortKey, page, per_page: PAGE_SIZE }),
   });
+  const rows: Transaction[] = listQuery.data?.data ?? [];
+  const total = listQuery.data?.meta.total ?? 0;
+  const { isLoading, isError, refetch, isFetching } = listQuery;
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -183,7 +151,7 @@ const Transacoes = () => {
           <div className="relative xl:col-span-2">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Pesquisar código, empresa, produto…"
+              placeholder="Pesquisar código, venda, referência, empresa…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-10"
@@ -198,14 +166,14 @@ const Transacoes = () => {
             <SelectTrigger><SelectValue placeholder="Empresa" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">Todas as empresas</SelectItem>
-              {empresas.map((e: string) => <SelectItem key={e} value={e}>{e}</SelectItem>)}
+              {empresas.map((e) => <SelectItem key={e.id} value={e.id}>{e.name}</SelectItem>)}
             </SelectContent>
           </Select>
           <Select value={productFilter} onValueChange={setProductFilter}>
             <SelectTrigger><SelectValue placeholder="Produto" /></SelectTrigger>
             <SelectContent className="max-h-72">
               <SelectItem value="all">Todos os produtos</SelectItem>
-              {produtos.map((p: string) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
+              {produtos.map((p) => <SelectItem key={p} value={p}>{p}</SelectItem>)}
             </SelectContent>
           </Select>
           <Select value={sortKey} onValueChange={(v) => setSortKey(v as SortKey)}>
@@ -267,24 +235,24 @@ const Transacoes = () => {
                       <EmptyState size="sm" icon={Filter} description="Ajuste os filtros ou aguarde novas transações." />
                     </td>
                   </tr>
-                ) : rows.map((t: any) => (
+                ) : rows.map((t) => (
                   <tr key={t.id} className="border-b border-border last:border-0 hover:bg-muted/30 transition-colors">
                     <td className="px-6 py-3 font-mono text-xs text-muted-foreground">{t.farmer_code}</td>
                     <td className="px-4 py-3">
                       <div>
-                        <p className="font-medium">{t.farmers?.full_name || "—"}</p>
-                        <p className="text-xs text-muted-foreground">{t.farmers?.province || "—"}</p>
+                        <p className="font-medium">{t.farmer.name || "—"}</p>
+                        <p className="text-xs text-muted-foreground">{t.farmer.province || "—"}</p>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-muted-foreground">{t.empresa}</td>
                     <td className="px-4 py-3">
-                      <span className="text-xs font-medium px-2 py-1 rounded bg-accent text-accent-foreground">
-                        {t.product}
+                      <span className="text-xs font-medium px-2 py-1 rounded bg-accent text-accent-foreground" title={t.sale_code}>
+                        {t.product || "—"}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right font-semibold">{t.valor}</td>
+                    <td className="px-4 py-3 text-right font-semibold">{fmtNum(t.valor)}</td>
                     <td className="px-4 py-3 text-muted-foreground text-xs">
-                      {t.transaction_date || new Date(t.created_at).toLocaleDateString("pt-AO")}
+                      {new Date(t.transaction_date).toLocaleString("pt-AO", { dateStyle: "short", timeStyle: "short" })}
                     </td>
                   </tr>
                 ))}
@@ -297,11 +265,11 @@ const Transacoes = () => {
               <CardListSkeleton count={5} />
             ) : rows.length === 0 ? (
               <EmptyState size="sm" icon={Filter} description="Ajuste os filtros ou aguarde novas transações." />
-            ) : rows.map((t: any) => (
+            ) : rows.map((t) => (
               <div key={t.id} className="p-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="font-medium text-sm truncate">{t.farmers?.full_name || "—"}</p>
-                  <span className="font-semibold text-sm">{t.valor} AOA</span>
+                  <p className="font-medium text-sm truncate">{t.farmer.name || "—"}</p>
+                  <span className="font-semibold text-sm">{fmtNum(t.valor)} AOA</span>
                 </div>
                 <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
                   <span className="font-mono">{t.farmer_code}</span>
@@ -311,7 +279,7 @@ const Transacoes = () => {
                   <span>{t.empresa}</span>
                 </div>
                 <p className="text-[10px] text-muted-foreground">
-                  {t.transaction_date || new Date(t.created_at).toLocaleDateString("pt-AO")}
+                  {new Date(t.transaction_date).toLocaleString("pt-AO", { dateStyle: "short", timeStyle: "short" })}
                 </p>
               </div>
             ))}
@@ -337,8 +305,6 @@ const Transacoes = () => {
     </div>
   );
 };
-
-type TopRow = { product?: string; empresa?: string; total_kz: number; count: number };
 
 function TopList({
   byKz, byCount, keyField,

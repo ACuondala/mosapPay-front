@@ -10,7 +10,8 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Loader2, Upload, Info, ArrowUp, ArrowDown, Download, ExternalLink } from "lucide-react";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { api } from "@/integrations/api/client";
+import { dashboardApi } from "@/integrations/api/dashboard";
 import { parseAmount, formatKz } from "@/lib/numberFormat";
 import { toast } from "sonner";
 
@@ -187,11 +188,13 @@ export default function RelatorioSnapshots() {
   const carregarDb = async () => {
     setLoadingDb(true);
     try {
-      const rows = await fetchAllApiPages<{ valor_recebido: string | null; total_gasto: string | null }>("/farmer");
-      const recebido = rows.reduce((a, r) => a + parseAmount(r.valor_recebido), 0);
-      const gasto = rows.reduce((a, r) => a + parseAmount(r.total_gasto), 0);
-      setDbTotals({ farmers: rows.length, recebido, gasto, saldo: Math.max(0, recebido - gasto) });
-      toast.success(`BD: ${rows.length} agricultores agregados.`);
+      // Totais calculados na API (agricultores visíveis ao utilizador).
+      const overview = await dashboardApi.overview();
+      const recebido = overview.finance.received;
+      const gasto = overview.finance.spent;
+      const farmers = overview.farmers.total;
+      setDbTotals({ farmers, recebido, gasto, saldo: Math.max(0, recebido - gasto) });
+      toast.success(`BD: ${farmers} agricultores agregados.`);
     } catch (err) {
       console.error(err);
       toast.error("Erro a ler totais da BD.");
@@ -230,11 +233,17 @@ export default function RelatorioSnapshots() {
     (async () => {
       setLoadingFarmers(true);
       try {
-        const rows = await fetchAllApiPages<{ code: string; full_name: string; phone: string | null }>("/farmer", { phone_neq: "" });
+        // Só os telefones da folha: a API devolve o agricultor de cada um.
+        const phones = aggs.map((a) => a.phone);
         const map = new Map<string, FarmerInfo>();
-        for (const r of rows) {
-          const p = normPhone(r.phone);
-          if (p && !map.has(p)) map.set(p, { code: r.code, full_name: r.full_name });
+        for (let i = 0; i < phones.length; i += 20_000) {
+          const res = await api.post<{ data: Array<{ phone: string; code: string; full_name: string }> }>(
+            "/farmers/phone-lookup", { phones: phones.slice(i, i + 20_000) },
+          );
+          for (const r of res.data) {
+            const p = normPhone(r.phone);
+            if (p && !map.has(p)) map.set(p, { code: r.code, full_name: r.full_name });
+          }
         }
         setFarmersByPhone(map);
       } catch (err) {
@@ -516,7 +525,7 @@ export default function RelatorioSnapshots() {
                       <td className="py-2 px-2 font-mono text-xs">{r.phone}</td>
                       <td className="py-2 px-2">
                         {r.code ? (
-                          <Link to={`/agricultor/${r.code}`} className="text-primary hover:underline inline-flex items-center gap-1">
+                          <Link to={`/agricultores/${r.code}`} className="text-primary hover:underline inline-flex items-center gap-1">
                             {r.name}
                             <ExternalLink className="h-3 w-3" />
                           </Link>
@@ -552,7 +561,7 @@ export default function RelatorioSnapshots() {
                     <div className="min-w-0">
                       <p className="font-medium truncate">
                         {r.code ? (
-                          <Link to={`/agricultor/${r.code}`} className="text-primary hover:underline">{r.name}</Link>
+                          <Link to={`/agricultores/${r.code}`} className="text-primary hover:underline">{r.name}</Link>
                         ) : <span className="text-warning">Órfão</span>}
                       </p>
                       <p className="text-xs font-mono text-muted-foreground">{r.phone} · {r.snapshots} snap</p>

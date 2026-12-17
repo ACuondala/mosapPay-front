@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
-import { api, fetchAllApiPages } from "@/integrations/api/client";
+import type { PaginatedResponse } from "@/integrations/api/client";
+import { ecasApi, ECA_STATUS_LABELS, type TrackingStatus } from "@/integrations/api/ecas";
 import { phaseOrder, type FarmerTracking, type SchoolVisit, type ProductionPhase } from "@/data/escolasData";
 
 export interface TechnicianLog {
@@ -36,23 +37,12 @@ export interface SchoolDetail {
   technicianLogs: TechnicianLog[];
 }
 
-/**
- * Regista PROBLEMA em `notes` com um formato próprio (ver EscolaDetalhe.tsx
- * submitIssueReport) porque farmer_production_phas não tem colunas dedicadas
- * para tipo/severidade/descrição de um problema — mantemos tudo num único
- * registo de fase em vez de criar uma tabela só para isto.
- */
-const parseArea = (value: unknown): number => {
-  if (value === null || value === undefined || value === "") return 0;
-  const match = String(value).replace(",", ".").match(/[\d.]+/);
-  return match ? parseFloat(match[0]) : 0;
-};
-
 const formatArea = (ha: number): string => {
   const rounded = Math.round(ha * 100) / 100;
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(2)} ha`;
 };
 
+/** Registos antigos guardam o problema em `notes` ("PROBLEMA: tipo | Severidade: x | descrição"). */
 const parseIssue = (notes: string | null): { hasIssue: boolean; issueType?: string; issueDescription?: string; issueSeverity?: string; observations: string } => {
   if (!notes || !notes.startsWith("PROBLEMA:")) {
     return { hasIssue: false, observations: notes || "" };
@@ -64,6 +54,29 @@ const parseIssue = (notes: string | null): { hasIssue: boolean; issueType?: stri
   return { hasIssue: true, issueType: notes.replace(/^PROBLEMA:\s*/, ""), issueDescription: "", observations: notes };
 };
 
+const TRACKING_TO_STATUS: Record<TrackingStatus, FarmerTracking["status"]> = {
+  no_prazo: "No Prazo",
+  atrasado: "Atrasado",
+  concluido: "Concluído",
+  sem_producao: "No Prazo",
+};
+
+/** Todas as páginas de um endpoint paginado da ECA (100 de cada vez, até `maxPages`). */
+async function allPages<T>(fetchPage: (page: number) => Promise<PaginatedResponse<T>>, maxPages = 50): Promise<T[]> {
+  const rows: T[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await fetchPage(page);
+    rows.push(...res.data);
+    if (page >= res.meta.last_page) break;
+  }
+  return rows;
+}
+
+/**
+ * Ficha de uma Escola de Campo: detalhe e totais (/ecas/{id}), agricultores
+ * inscritos com a produção actual (/ecas/{id}/farmers) e registos de campo
+ * (/ecas/{id}/logs). Os totais vêm calculados da API.
+ */
 export function useSchoolDetail(id: string | undefined) {
   const [school, setSchool] = useState<SchoolDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,191 +88,89 @@ export function useSchoolDetail(id: string | undefined) {
     }
 
     setLoading(true);
-    let dbSchool: any;
     try {
-      const res = await api.get<{ data: any }>(`/school/${id}`);
-      dbSchool = res.data;
-    } catch {
-      setSchool(null);
-      setLoading(false);
-      return;
-    }
+      const [detail, farmerRows, logRows] = await Promise.all([
+        ecasApi.show(id),
+        allPages((page) => ecasApi.farmers(id, { page, per_page: 100 })),
+        allPages((page) => ecasApi.logs(id, { page, per_page: 100 }), 10),
+      ]);
+      const eca = detail.data;
+      const stats = detail.stats;
 
-    if (!dbSchool) {
-      setSchool(null);
-      setLoading(false);
-      return;
-    }
-
-    const [provRes, munRes] = await Promise.all([
-      dbSchool.province_id
-        ? api.get<{ data: any }>(`/province/${dbSchool.province_id}`).catch(() => null)
-        : Promise.resolve(null),
-      dbSchool.municipality_id
-        ? api.get<{ data: any }>(`/municipality/${dbSchool.municipality_id}`).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-
-    const provinceName = provRes?.data?.name || "";
-    const municipalityName = munRes?.data?.name || "";
-
-    // Carregar agricultores reais que pertencem a esta escola.
-    // O campo farmers.school guarda o nome da escola — comparar normalizado.
-    // É essencial filtrar também por município, pois o mesmo nome de escola
-    // pode existir em municípios diferentes (ex.: "1 De Maio" em Cubal e Balombo).
-    const schoolNameNorm = (dbSchool.name || "").trim().toLowerCase();
-    const provinceNameNorm = provinceName.trim().toLowerCase();
-    const municipalityNameNorm = municipalityName.trim().toLowerCase();
-
-    let farmers: FarmerTracking[] = [];
-    let technicianLogs: TechnicianLog[] = [];
-    let totalAreaHa = 0;
-    let hasParcels = false;
-
-    if (schoolNameNorm) {
-      const farmerRows = await fetchAllApiPages<any>("/farmer", {
-        _or: `school.ilike.%${dbSchool.name}%`,
-        status_neq: "Removido",
-        order_by: "full_name",
-        order_dir: "asc",
-      }).catch(() => []);
-
-      const matchedFarmers = (farmerRows || []).filter((f: any) => {
-        const fSchool = (f.school || "").trim().toLowerCase();
-        const fProv = (f.province || "").trim().toLowerCase();
-        const fMun = (f.municipality || "").trim().toLowerCase();
-        if (fSchool !== schoolNameNorm) return false;
-        if (provinceNameNorm && fProv !== provinceNameNorm) return false;
-        if (municipalityNameNorm && fMun !== municipalityNameNorm) return false;
-        return true;
-      });
-
-      const codes = matchedFarmers.map((f: any) => f.code);
-      const parcelsByFarmer: Record<string, any[]> = {};
-      const productionByFarmer: Record<string, any[]> = {};
-      const phasesByProduction: Record<string, any[]> = {};
-
-      if (codes.length > 0) {
-        const codesCsv = codes.join(",");
-        const [parcelRows, productionRows] = await Promise.all([
-          fetchAllApiPages<any>("/farmer-parcel", { farmer_code_in: codesCsv }).catch(() => []),
-          fetchAllApiPages<any>("/farmer-production", { farmer_code_in: codesCsv }).catch(() => []),
-        ]);
-
-        hasParcels = parcelRows.length > 0;
-        for (const p of parcelRows) {
-          (parcelsByFarmer[p.farmer_code] ||= []).push(p);
-          totalAreaHa += parseArea(p.area);
-        }
-        for (const pr of productionRows) (productionByFarmer[pr.farmer_code] ||= []).push(pr);
-
-        const productionIds = productionRows.map((p: any) => p.id);
-        if (productionIds.length > 0) {
-          const phaseRows = await fetchAllApiPages<any>("/farmer-production-phas", {
-            production_id_in: productionIds.join(","),
-          }).catch(() => []);
-          for (const ph of phaseRows) (phasesByProduction[ph.production_id] ||= []).push(ph);
-        }
-      }
-
-      const today = new Date().toISOString().slice(0, 10);
-
-      farmers = matchedFarmers.map((f: any) => {
-        const parcels = (parcelsByFarmer[f.code] || []).map((p: any) => ({
-          label: p.parcel_code,
-          area: p.area,
-          lat: p.lat || "",
-          lon: p.lon || "",
-          culture: p.culture,
-        }));
-
-        const productions = productionByFarmer[f.code] || [];
-        let current: any = null;
-        for (const pr of productions) {
-          const idx = phaseOrder.indexOf(pr.current_phase);
-          const curIdx = current ? phaseOrder.indexOf(current.current_phase) : -1;
-          if (!current || idx > curIdx) current = pr;
-        }
-
-        let visitCount = 0;
-        let lastVisit = "";
-        for (const pr of productions) {
-          const phs = phasesByProduction[pr.id] || [];
-          visitCount += phs.length;
-          for (const ph of phs) {
-            const phDate = ph.phase_date ? String(ph.phase_date).slice(0, 10) : "";
-            if (phDate && phDate > lastVisit) lastVisit = phDate;
-            const issue = parseIssue(ph.notes);
-            technicianLogs.push({
-              farmerId: f.code,
-              farmerName: f.full_name,
-              parcel: pr.parcel_code || "—",
-              phase: ph.phase,
-              date: phDate,
-              observations: issue.observations,
-              techNote: ph.tech_note || "",
-              hasIssue: issue.hasIssue,
-              issueType: issue.issueType,
-              issueDescription: issue.issueDescription,
-              issueSeverity: issue.issueSeverity,
-              photos: ph.photos || [],
-            });
-          }
-        }
-
-        const currentPhase: ProductionPhase = phaseOrder.includes(current?.current_phase) ? current.current_phase : "Preparação";
-        let status: "No Prazo" | "Atrasado" | "Concluído" = "No Prazo";
-        if (currentPhase === "Pós-Colheita") status = "Concluído";
-        else if (current?.expected_harvest && String(current.expected_harvest).slice(0, 10) < today) status = "Atrasado";
-
+      const farmers: FarmerTracking[] = farmerRows.map((f) => {
+        const production = f.production;
         return {
           id: f.code,
           name: f.full_name,
-          culture: current?.culture || "—",
-          area: current?.area || "—",
-          currentPhase,
-          startDate: current?.planted_date ? String(current.planted_date).slice(0, 10) : "—",
-          expectedHarvest: current?.expected_harvest ? String(current.expected_harvest).slice(0, 10) : "—",
-          status,
-          visits: visitCount,
-          lastVisit: lastVisit || "—",
-          notes: "",
-          parcels,
+          culture: production?.culture || "—",
+          area: production?.area != null ? formatArea(Number(production.area)) : "—",
+          currentPhase: (phaseOrder.includes(production?.current_phase as ProductionPhase)
+            ? production!.current_phase
+            : "Preparação") as ProductionPhase,
+          startDate: production?.planted_date ? production.planted_date.slice(0, 10) : "—",
+          expectedHarvest: production?.expected_harvest ? production.expected_harvest.slice(0, 10) : "—",
+          status: TRACKING_TO_STATUS[f.tracking] ?? "No Prazo",
+          visits: f.visits,
+          lastVisit: production?.last_phase_date ? production.last_phase_date.slice(0, 10) : "—",
+          notes: f.last_note || "",
+          parcels: f.parcels.map((p) => ({
+            label: p.code,
+            area: formatArea(Number(p.area) || 0),
+            lat: p.lat != null ? String(p.lat) : "",
+            lon: p.lon != null ? String(p.lon) : "",
+            culture: p.cultures.join(", "),
+          })),
         };
       });
 
+      const technicianLogs: TechnicianLog[] = logRows.map((log) => {
+        const issue = parseIssue(log.notes);
+        const hasIssue = !!log.issue_type || issue.hasIssue;
+        return {
+          farmerId: log.farmer?.code || "",
+          farmerName: log.farmer?.full_name || "—",
+          parcel: log.parcel_code || "—",
+          phase: log.phase as ProductionPhase,
+          date: log.phase_date ? log.phase_date.slice(0, 10) : "",
+          observations: log.notes || "",
+          techNote: log.tech_note || "",
+          hasIssue,
+          issueType: log.issue_type || issue.issueType,
+          issueDescription: issue.issueDescription ?? (hasIssue ? log.notes || "" : undefined),
+          issueSeverity: log.issue_severity || issue.issueSeverity,
+          photos: [],
+        };
+      });
       technicianLogs.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+
+      const visits: SchoolVisit[] = technicianLogs.map((log) => ({
+        date: log.date,
+        type: log.hasIssue ? "Problema" : log.phase,
+        observations: log.observations,
+        farmersPresent: 1,
+      }));
+
+      setSchool({
+        id: eca.id,
+        name: eca.name,
+        province: eca.municipality?.province?.name || "",
+        provinceSlug: eca.municipality?.province?.slug || "",
+        municipality: eca.municipality?.name || "",
+        village: eca.village || "",
+        technician: eca.technician || "",
+        technicianPhone: eca.technician_phone || "",
+        status: ECA_STATUS_LABELS[eca.status] ?? eca.status,
+        createdAt: eca.created_at ? eca.created_at.slice(0, 10) : "—",
+        totalFarmers: stats.farmers.total,
+        totalArea: formatArea(Number(stats.parcels.area) || 0),
+        activeCycles: stats.active_cycles,
+        farmers,
+        visits,
+        technicianLogs,
+      });
+    } catch {
+      setSchool(null);
     }
-
-    const visits: SchoolVisit[] = technicianLogs.map((log) => ({
-      date: log.date,
-      type: log.hasIssue ? "Problema" : log.phase,
-      observations: log.observations,
-      farmersPresent: 1,
-    }));
-
-    setSchool({
-      id: dbSchool.id,
-      name: dbSchool.name,
-      province: provinceName,
-      provinceSlug: provRes?.data?.slug || "",
-      municipality: municipalityName,
-      village: dbSchool.village || "",
-      technician: dbSchool.technician || "",
-      technicianPhone: dbSchool.technician_phone || "",
-      status: dbSchool.status,
-      createdAt: dbSchool.created_at ? new Date(dbSchool.created_at).toISOString().split("T")[0] : "—",
-      totalFarmers: farmers.length || Number(dbSchool.total_farmers) || 0,
-      // Área Total = soma real das parcelas dos produtores da escola, não o
-      // campo estático schools.total_area (que fica desactualizado assim que
-      // uma parcela é criada, editada ou removida).
-      totalArea: hasParcels ? formatArea(totalAreaHa) : (dbSchool.total_area || "0 ha"),
-      activeCycles: Number(dbSchool.active_cycles) || 0,
-      farmers,
-      visits,
-      technicianLogs,
-    });
-
     setLoading(false);
   }, [id]);
 

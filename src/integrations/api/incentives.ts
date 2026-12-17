@@ -92,6 +92,38 @@ export interface BatchResult {
   skipped: BatchRowResult[];
 }
 
+export interface ReceivedImportRow {
+  index: number;
+  phone: string;
+  amount: number | null;
+  raw_amount: string;
+  farmer: { id: string; code: string; full_name: string } | null;
+  valid: boolean;
+  errors: string[];
+}
+
+export interface ReceivedImportFarmer {
+  id: string;
+  code: string;
+  full_name: string;
+  phone: string | null;
+  old_received: number;
+  new_received: number;
+  new_balance: number;
+}
+
+export interface ReceivedImportPreview {
+  rows: ReceivedImportRow[];
+  farmers: ReceivedImportFarmer[];
+  summary: { rows_count: number; valid_count: number; invalid_count: number; farmers_count: number; total_amount: number };
+}
+
+export interface ReceivedImportResult {
+  updated: number;
+  total_amount: number;
+  skipped: ReceivedImportRow[];
+}
+
 export const incentivesApi = {
   list(filters: { search?: string; status?: string; page?: number; per_page?: number }): Promise<IncentiveListResponse> {
     return api.get<IncentiveListResponse>("/farmer-incentives", filters);
@@ -113,5 +145,15 @@ export const incentivesApi = {
   /** Cria tudo numa transação; as linhas inválidas vêm em `skipped`. */
   async createBatch(payload: BatchPayload): Promise<BatchResult> {
     return (await api.post<{ data: BatchResult }>("/farmer-incentives/batch", payload)).data;
+  },
+
+  /** Não grava: associa cada linha (telefone, valor) a um agricultor e mostra o valor actual e o novo. */
+  async previewReceivedImport(rows: { phone: string; amount: string }[]): Promise<ReceivedImportPreview> {
+    return (await api.post<{ data: ReceivedImportPreview }>("/farmers/received-import/preview", { rows })).data;
+  },
+
+  /** Define o valor recebido de cada agricultor associado (numa transação, com histórico de saldo). */
+  async importReceived(rows: { phone: string; amount: string }[]): Promise<ReceivedImportResult> {
+    return (await api.post<{ data: ReceivedImportResult }>("/farmers/received-import", { rows })).data;
   },
 };

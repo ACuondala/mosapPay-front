@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -23,22 +23,13 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { api, fetchAllApiPages } from "@/integrations/api/client";
+import { backofficeVendasApi } from "@/features/vendas/api";
 import { suppliersApi } from "@/integrations/api/suppliers";
 import { SUPPLIERS_KEY } from "@/components/fornecedores/keys";
 import {
   usePriceAnalysis,
   usePriceAlertReviews,
 } from "@/hooks/usePriceAnalysis";
-
-interface RecentSale {
-  id: string;
-  farmer_name: string | null;
-  sale_code: string;
-  created_at: string;
-  total: number | string;
-  payment_status: string;
-}
 
 const Mosap3Pay = () => {
   // Fornecedores, produtos e terminais: totais da API (/suppliers/summary),
@@ -48,37 +39,17 @@ const Mosap3Pay = () => {
     queryFn: suppliersApi.summary,
   });
 
-  const [sales, setSales] = useState({ totalSales: 0, totalRevenue: 0, pendingPayments: 0 });
-  const [recentSales, setRecentSales] = useState<RecentSale[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  // Vendas: endpoints antigos (/pos-sale). Isoladas, para uma falha aqui não
-  // deixar os outros cards a zero.
-  useEffect(() => {
-    let cancelled = false;
-    const fetchSales = async () => {
-      setLoading(true);
-      try {
-        const [salesData, recentRes] = await Promise.all([
-          fetchAllApiPages<{ total: number | string; payment_status: string }>("/pos-sale", {}),
-          api.get<{ data: RecentSale[] }>("/pos-sale", { order_by: "created_at", order_dir: "desc", per_page: 5 }),
-        ]);
-        if (cancelled) return;
-        setSales({
-          totalSales: salesData.length,
-          totalRevenue: salesData.reduce((sum, s) => sum + Number(s.total || 0), 0),
-          pendingPayments: salesData.filter((s) => s.payment_status === "pendente").length,
-        });
-        setRecentSales(recentRes.data || []);
-      } catch {
-        // Sem vendas disponíveis: os cards ficam a 0.
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    fetchSales();
-    return () => { cancelled = true; };
-  }, []);
+  // Vendas do POS: totais (summary) e as 5 mais recentes num só pedido.
+  const { data: salesPage, isLoading: loading } = useQuery({
+    queryKey: ["backoffice-sales", "dashboard"],
+    queryFn: () => backofficeVendasApi.listar({ page: 1, per_page: 5 }),
+  });
+  const sales = {
+    totalSales: salesPage?.summary.vendas ?? 0,
+    totalRevenue: salesPage?.summary.total ?? 0,
+    openSales: salesPage?.summary.em_aberto ?? 0,
+  };
+  const recentSales = salesPage?.data ?? [];
 
   const pendingSuppliers = summary?.by_status.pendente ?? 0;
 
@@ -125,8 +96,8 @@ const Mosap3Pay = () => {
     },
     {
       icon: AlertTriangle,
-      label: "Pagamentos Pendentes",
-      value: sales.pendingPayments,
+      label: "Vendas em aberto",
+      value: sales.openSales,
       color: "text-destructive",
       link: "/mosap3pay/vendas",
     },
@@ -203,23 +174,23 @@ const Mosap3Pay = () => {
                   className="flex items-center justify-between p-2 rounded-md bg-muted/30"
                 >
                   <div>
-                    <p className="text-sm font-medium">{sale.farmer_name}</p>
+                    <p className="text-sm font-medium">{sale.produtor.nome}</p>
                     <p className="text-xs text-muted-foreground">
-                      {sale.sale_code} •{" "}
-                      {new Date(sale.created_at).toLocaleDateString("pt-AO")}
+                      {sale.codigo} •{" "}
+                      {sale.criada_em ? new Date(sale.criada_em).toLocaleDateString("pt-AO") : "—"}
                     </p>
                   </div>
                   <div className="text-right">
                     <p className="text-sm font-bold">
-                      {Number(sale.total).toLocaleString("pt-AO")} Kz
+                      {sale.total.toLocaleString("pt-AO")} Kz
                     </p>
                     <Badge
                       variant={
-                        sale.payment_status === "pago" ? "default" : "secondary"
+                        sale.estado === "pago" ? "default" : "secondary"
                       }
                       className="text-[10px]"
                     >
-                      {sale.payment_status}
+                      {sale.estado_rotulo}
                     </Badge>
                   </div>
                 </div>

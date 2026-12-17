@@ -298,6 +298,8 @@ const Mosap3PayPOS = ({
   >({});
   const [patecItems, setPatecItems] = useState<PatecItemFull[]>([]);
   const [farmerBalance, setFarmerBalance] = useState<number>(0);
+  /** Plafond diário de compras do produtor (Configurações > Pagamentos), vindo da API. */
+  const [dailyLimit, setDailyLimit] = useState<{ max: number; left: number } | null>(null);
 
   // Parcela selecionada (após escolher agricultor)
 
@@ -352,6 +354,8 @@ const Mosap3PayPOS = ({
     DEFAULT_WALLET_TIMEOUT_SECONDS,
   );
   const [walletError, setWalletError] = useState<string | null>(null);
+  /** Código e texto original da Unitel quando o pagamento não é concluído. */
+  const [walletErrorDetail, setWalletErrorDetail] = useState<string | null>(null);
   const walletAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
   // Pagamento parcelar: venda criada no servidor (POST /vendas) e paga em
   // parcelas de até 50.000 Kz, no máximo 3 por dia (regras no backend).
@@ -755,6 +759,18 @@ const Mosap3PayPOS = ({
   const loadFarmerContext = async (f: Farmer): Promise<PatecItemFull[]> => {
     const ctx = await vendasApi.contexto(f.id);
     setFarmerBalance(ctx.produtor.saldo_disponivel);
+    const lim = ctx.produtor.limites_hoje;
+    setDailyLimit(
+      lim?.valor_maximo_dia != null && lim.compra_restante_hoje != null
+        ? { max: lim.valor_maximo_dia, left: lim.compra_restante_hoje }
+        : null,
+    );
+    if (lim?.compra_restante_hoje != null && lim.compra_restante_hoje <= 0) {
+      toast.error(
+        `Plafond diário atingido: o produtor já comprou hoje ${Number(lim.compras_hoje ?? 0).toLocaleString("pt-AO")} Kz (máximo ${Number(lim.valor_maximo_dia ?? 0).toLocaleString("pt-AO")} Kz). Pode voltar a comprar amanhã.`,
+        { duration: 8000 },
+      );
+    }
     setSupplierHasSeries(ctx.pode_facturar);
     if (!ctx.pode_facturar && ctx.motivo_sem_factura) {
       toast.error(`Não é possível vender: ${ctx.motivo_sem_factura}.`);
@@ -882,6 +898,7 @@ const Mosap3PayPOS = ({
     setPatecBlock(null);
     setPatecValidity(null);
     setFarmerBalance(Number(f.saldo_final ?? 0));
+    setDailyLimit(null);
 
     if (isSimBlocked(f.sim_status)) {
       const r = simStatusReason(f.sim_status);
@@ -1072,6 +1089,15 @@ const Mosap3PayPOS = ({
     return product.max_per_farmer_per_season - purchased - inCart;
   };
 
+  /** true (e avisa) se o total passar o plafond diário de compras do produtor. */
+  const exceedsDaily = (total: number) => {
+    if (!dailyLimit || total <= dailyLimit.left + 0.009) return false;
+    toast.error(
+      `Plafond diário: hoje o produtor só pode comprar mais ${dailyLimit.left.toLocaleString("pt-AO")} Kz (máximo ${dailyLimit.max.toLocaleString("pt-AO")} Kz por dia).`,
+    );
+    return true;
+  };
+
   const addToCart = (product: Product) => {
     if (farmerBalance <= 0) {
       toast.error(
@@ -1104,6 +1130,7 @@ const Mosap3PayPOS = ({
       toast.error("Saldo insuficiente.");
       return;
     }
+    if (exceedsDaily(currentCartTotal + itemTotal)) return;
     setCart((prev) => {
       const existing = prev.find((c) => c.product.id === product.id);
       if (existing) {
@@ -1148,6 +1175,7 @@ const Mosap3PayPOS = ({
               toast.error("Saldo de incentivo insuficiente");
               return c;
             }
+            if (exceedsDaily(currentCartTotal + itemCost)) return c;
           }
           return { ...c, quantity: newQty };
         })
@@ -1168,6 +1196,12 @@ const Mosap3PayPOS = ({
     0,
   );
   const cartTotal = cartSubtotal + cartIva;
+  const overDailyLimit = !!dailyLimit && cartTotal > dailyLimit.left + 0.009;
+  //const cartBlocked = cartBlocked || overDailyLimit;
+  const cartBlocked = overDailyLimit;
+  const dailyLimitText = dailyLimit
+    ? `Passa o plafond diário: resta ${dailyLimit.left.toLocaleString("pt-AO")} Kz de ${dailyLimit.max.toLocaleString("pt-AO")} Kz`
+    : "";
 
   // A venda é criada no servidor (POST /vendas) — ver initiateWalletPayment.
 
@@ -1454,6 +1488,7 @@ const Mosap3PayPOS = ({
     if (!farmer || !farmer.phone) return;
     setWalletConversationId(null);
     setWalletError(null);
+    setWalletErrorDetail(null);
     setWalletSecondsLeft(walletTimeoutSeconds);
     setWalletStatus("connecting");
     setWalletDialogOpen(true);
@@ -1486,6 +1521,12 @@ const Mosap3PayPOS = ({
 
       if (r.pagamento.estado === "falhado" || r.pagamento.estado === "expirado") {
         setWalletError(r.pagamento.mensagem || "Pedido recusado pela Unitel Money.");
+        setWalletErrorDetail(
+          r.pagamento.codigo_resultado
+            ? `Unitel ${r.pagamento.codigo_resultado}${r.pagamento.detalhe ? ` — ${r.pagamento.detalhe}` : ""}`
+            : null,
+        );
+
         setWalletStatus("failed");
         return;
       }
@@ -1560,6 +1601,12 @@ const Mosap3PayPOS = ({
           walletAbortRef.current.aborted = true;
           setWalletStatus("failed");
           setWalletError(r.pagamento.mensagem || "Pagamento recusado pelo agricultor.");
+          setWalletErrorDetail(
+            r.pagamento.codigo_resultado
+              ? `Unitel ${r.pagamento.codigo_resultado}${r.pagamento.detalhe ? ` — ${r.pagamento.detalhe}` : ""}`
+              : null,
+          );
+
           toast.error("Pagamento não concluído: " + (r.pagamento.mensagem || "PIN inválido ou negado."));
           return;
         }
@@ -1976,6 +2023,14 @@ const Mosap3PayPOS = ({
                         ⚠ Saldo insuficiente
                       </p>
                     )}
+                    {dailyLimit && (
+                      <p
+                        className={`text-[9px] font-medium leading-none mt-0.5 ${dailyLimit.left <= 0 ? "text-[hsl(0,70%,65%)]" : "text-[hsl(220,10%,60%)]"}`}
+                        title="Plafond diário de compras definido pelo backoffice"
+                      >
+                        Plafond hoje: {dailyLimit.left.toLocaleString("pt-AO")} / {dailyLimit.max.toLocaleString("pt-AO")} Kz
+                      </p>
+                    )}
                   </div>
                   <button
                     onClick={() => {
@@ -2322,6 +2377,11 @@ const Mosap3PayPOS = ({
                 Saldo insuficiente
               </p>
             )}
+            {farmer && overDailyLimit && (
+              <p className="text-xs text-[hsl(0,70%,60%)] font-semibold text-center mt-1">
+                {dailyLimitText}
+              </p>
+            )}
             {/* Doc type */}
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -2370,7 +2430,7 @@ const Mosap3PayPOS = ({
                 !farmer ||
                 processing ||
                 farmerBalance <= 0 ||
-                cartTotal > farmerBalance ||
+                cartBlocked ||
                 isSimBlocked(farmer?.sim_status) ||
                 !!patecBlock ||
                 supplierHasSeries === false
@@ -2461,6 +2521,11 @@ const Mosap3PayPOS = ({
                   Saldo insuficiente
                 </p>
               )}
+              {overDailyLimit && (
+                <p className="text-xs text-[hsl(0,70%,60%)] font-semibold text-center">
+                  {dailyLimitText}
+                </p>
+              )}
 
               {patecBlock && (
                 <Alert variant="destructive" className="mt-3">
@@ -2496,7 +2561,7 @@ const Mosap3PayPOS = ({
                   !!patecBlock ||
                   !farmer?.phone ||
                   farmerBalance <= 0 ||
-                  cartTotal > farmerBalance
+                  cartBlocked
                 }
                 className="bg-[hsl(45,70%,40%)] text-[hsl(220,20%,10%)] hover:bg-[hsl(45,75%,45%)]"
               >
@@ -2658,6 +2723,9 @@ const Mosap3PayPOS = ({
                   <AlertTitle>Pagamento não concluído</AlertTitle>
                   <AlertDescription>
                     {walletError || "Erro na carteira Money."}
+                    {walletErrorDetail && (
+                      <span className="block mt-1 text-xs opacity-80">{walletErrorDetail}</span>
+                    )}
                   </AlertDescription>
                 </Alert>
               )}
@@ -3430,6 +3498,11 @@ const Mosap3PayPOS = ({
                           Saldo insuficiente
                         </p>
                       )}
+                      {farmer && overDailyLimit && (
+                        <p className="text-xs text-destructive font-semibold text-center mt-1">
+                          {dailyLimitText}
+                        </p>
+                      )}
                     </div>
                     <Button
                       className="w-full mt-3"
@@ -3438,7 +3511,7 @@ const Mosap3PayPOS = ({
                         !farmer ||
                         cart.length === 0 ||
                         farmerBalance <= 0 ||
-                        cartTotal > farmerBalance ||
+                        cartBlocked ||
                         isSimBlocked(farmer?.sim_status) ||
                         !!patecBlock ||
                         supplierHasSeries === false
@@ -3926,6 +3999,9 @@ const Mosap3PayPOS = ({
                 <AlertDescription>
                   {walletError ||
                     "O agricultor recusou ou ocorreu um erro na carteira Money."}
+                  {walletErrorDetail && (
+                    <span className="block mt-1 text-xs opacity-80">{walletErrorDetail}</span>
+                  )}
                 </AlertDescription>
               </Alert>
             )}

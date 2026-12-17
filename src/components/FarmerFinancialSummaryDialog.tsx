@@ -6,7 +6,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { supabase } from "@/integrations/supabase/client";
+import { transactionsApi, type Transaction } from "@/integrations/api/transactions";
 import { parseAmount, formatKz, computeSaldoFinal } from "@/lib/numberFormat";
 
 interface Farmer {
@@ -17,15 +17,6 @@ interface Farmer {
   saldo_final?: string | null;
 }
 
-interface Tx {
-  id: string;
-  product: string;
-  empresa: string;
-  valor: string;
-  transaction_date: string | null;
-  created_at: string;
-}
-
 interface Props {
   farmer: Farmer | null;
   open: boolean;
@@ -33,21 +24,20 @@ interface Props {
 }
 
 const FarmerFinancialSummaryDialog = ({ farmer, open, onOpenChange }: Props) => {
-  const [txs, setTxs] = useState<Tx[]>([]);
+  const [txs, setTxs] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(false);
 
+  // Parcelas pagas (MOSAP3Pay) do agricultor, mais recentes primeiro.
   useEffect(() => {
     if (!open || !farmer) return;
+    let cancelled = false;
     setLoading(true);
-    supabase
-      .from("farmer_transactions")
-      .select("id, product, empresa, valor, transaction_date, created_at")
-      .eq("farmer_code", farmer.code)
-      .order("created_at", { ascending: false })
-      .then(({ data }) => {
-        setTxs((data as Tx[]) || []);
-        setLoading(false);
-      });
+    transactionsApi
+      .list({ farmer_code: farmer.code, per_page: 100 })
+      .then((res) => { if (!cancelled) setTxs(res.data); })
+      .catch(() => { if (!cancelled) setTxs([]); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [open, farmer]);
 
   if (!farmer) return null;
@@ -56,7 +46,7 @@ const FarmerFinancialSummaryDialog = ({ farmer, open, onOpenChange }: Props) => 
   const usado = parseAmount(farmer.total_gasto);
   // Saldo Final canónico: max(0, recebido − gasto). Ignora saldo_final da BD.
   const saldoFinal = computeSaldoFinal(recebido, usado);
-  const totalTxs = txs.reduce((acc, t) => acc + parseAmount(t.valor), 0);
+  const totalTxs = txs.reduce((acc, t) => acc + Number(t.valor || 0), 0);
   const desvio = totalTxs - usado;
 
   return (
@@ -92,7 +82,7 @@ const FarmerFinancialSummaryDialog = ({ farmer, open, onOpenChange }: Props) => 
 
         {!loading && txs.length > 0 && Math.abs(desvio) > 0.01 && (
           <div className="text-xs px-3 py-2 rounded border border-warning/30 bg-warning/10 text-warning-foreground">
-            <strong>Atenção:</strong> soma das {txs.length} transações ({formatKz(totalTxs)}) difere do "Usado" guardado ({formatKz(usado)}) em <strong>{formatKz(desvio)}</strong>.
+            <strong>Atenção:</strong> soma das {txs.length} parcelas pagas via MOSAP3Pay ({formatKz(totalTxs)}) difere do "Usado" guardado ({formatKz(usado)}) em <strong>{formatKz(desvio)}</strong>.
           </div>
         )}
 
@@ -135,9 +125,9 @@ const FarmerFinancialSummaryDialog = ({ farmer, open, onOpenChange }: Props) => 
                   txs.map((t) => (
                     <tr key={t.id} className="border-t border-border hover:bg-muted/30">
                       <td className="px-3 py-2 text-muted-foreground text-xs whitespace-nowrap">
-                        {t.transaction_date || new Date(t.created_at).toLocaleDateString("pt-AO")}
+                        {new Date(t.transaction_date).toLocaleDateString("pt-AO")}
                       </td>
-                      <td className="px-3 py-2">{t.product}</td>
+                      <td className="px-3 py-2">{t.product || "—"}</td>
                       <td className="px-3 py-2 text-muted-foreground">{t.empresa}</td>
                       <td className="px-3 py-2 text-right font-medium tabular-nums">{formatKz(t.valor)}</td>
                     </tr>

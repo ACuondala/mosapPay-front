@@ -36,6 +36,8 @@ export interface CatalogSource {
   removePos?: (id: string) => Promise<void>;
   saveSeller?: (payload: SellerPayload, id?: string) => Promise<ApiSupplierSeller>;
   catalog?: ProductWriter;
+  /** Só no backoffice (suppliers.update): limite por produtor/época do produto. */
+  setLimit?: (productId: string, limit: number | null) => Promise<ApiSupplierProduct>;
   /** Texto que explica porque não se pode registar (ex.: empresa pendente). */
   readOnlyReason?: string | null;
 }
@@ -54,10 +56,11 @@ export interface ProductWriter {
 export const PORTAL_KEY = ["supplier-portal"] as const;
 
 /**
- * Backoffice: só consulta, sem vendedores. O histórico do stock só existe
- * para empresas aprovadas (a API responde 404 às outras).
+ * Backoffice: só consulta, sem vendedores, excepto o limite por produtor/época
+ * dos produtos (com suppliers.update). O histórico do stock só existe para
+ * empresas aprovadas (a API responde 404 às outras).
  */
-export function backofficeSource(supplierId: string, approved: boolean): CatalogSource {
+export function backofficeSource(supplierId: string, approved: boolean, canSetLimit = false): CatalogSource {
   return {
     key: [...SUPPLIERS_KEY, supplierId],
     stores: () => suppliersApi.stores(supplierId),
@@ -67,6 +70,7 @@ export function backofficeSource(supplierId: string, approved: boolean): Catalog
     posPage: (params) => suppliersApi.posPage(supplierId, params),
     productsPage: (params) => suppliersApi.productsPage(supplierId, params),
     movements: approved ? stockApi.movements : undefined,
+    setLimit: canSetLimit ? (productId, limit) => suppliersApi.setProductLimit(supplierId, productId, limit) : undefined,
   };
 }
 

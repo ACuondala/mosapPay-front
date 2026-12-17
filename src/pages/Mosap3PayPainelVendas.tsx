@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
@@ -30,7 +30,8 @@ import {
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/ui/error-state";
-import { api, fetchAllApiPages } from "@/integrations/api/client";
+import { backofficeVendasApi } from "@/features/vendas/api";
+import { FiltroFornecedor } from "@/features/vendas/FiltroFornecedor";
 import {
   ResponsiveContainer,
   BarChart,
@@ -87,126 +88,31 @@ const Mosap3PayPainelVendas = () => {
     }
   }, [preset]);
 
-  const { data: suppliers = [] } = useQuery({
-    queryKey: ["pv-suppliers"],
-    queryFn: async () => {
-      const res = await api.get<{ data: { id: string; name: string }[] }>(
-        "/supplier",
-        { order_by: "name", order_dir: "asc" },
-      );
-      return res.data || [];
-    },
+  // Tudo agregado na API (/sales/painel). Sem estado contam as vendas
+  // pendentes, parciais e pagas; os dias são os de Luanda.
+  const panelQuery = useQuery({
+    queryKey: ["backoffice-sales-panel", start, end, supplierId, statusFilter],
+    enabled: !!start && !!end && start <= end,
+    queryFn: () =>
+      backofficeVendasApi.painel({
+        de: start,
+        ate: end,
+        supplier_id: supplierId !== "all" ? supplierId : undefined,
+        estado: statusFilter !== "all" ? statusFilter : undefined,
+      }),
   });
 
-  const range = useMemo(() => {
-    const s = `${start}T00:00:00`;
-    const e = `${end}T23:59:59`;
-    return { s, e };
-  }, [start, end]);
-
-  // Um único pedido com per_page:10000 era cortado, em silêncio, para 1000
-  // registos pelo servidor (AppliesApiQueryFilters::clampPerPage) — o painel
-  // ficava incompleto sem qualquer aviso a partir daí. fetchAllApiPages
-  // pagina de facto até ao fim (até 500 mil registos por defeito).
-  const salesQuery = useQuery({
-    queryKey: ["pv-sales", range.s, range.e, supplierId, statusFilter],
-    queryFn: async () => {
-      const params: Record<string, any> = {
-        created_at_gte: range.s,
-        created_at_lte: range.e,
-        order_by: "created_at",
-        order_dir: "asc",
-      };
-      if (supplierId !== "all") params.supplier_id = supplierId;
-      if (statusFilter !== "all") params.payment_status = statusFilter;
-      return fetchAllApiPages<any>("/pos-sale", params);
-    },
-  });
-
-  const itemsQuery = useQuery({
-    queryKey: ["pv-items", range.s, range.e, supplierId, statusFilter],
-    enabled: !!salesQuery.data,
-    queryFn: async () => {
-      const ids = (salesQuery.data || []).map((s) => s.id);
-      if (!ids.length) return [];
-      // chunk to avoid URL length issues
-      const out: any[] = [];
-      for (let i = 0; i < ids.length; i += 200) {
-        const chunk = ids.slice(i, i + 200);
-        const rows = await fetchAllApiPages<any>("/pos-sale-item", {
-          sale_id_in: chunk.join(","),
-        });
-        out.push(...rows);
-      }
-      return out;
-    },
-  });
-
-  const sales = salesQuery.data || [];
-  const items = itemsQuery.data || [];
-
-  const kpis = useMemo(() => {
-    const totalVendido = sales.reduce((s, x) => s + Number(x.total || 0), 0);
-    const totalIva = sales.reduce((s, x) => s + Number(x.iva_total || 0), 0);
-    const totalSubtotal = sales.reduce(
-      (s, x) => s + Number(x.subtotal || 0),
-      0,
-    );
-    const nVendas = sales.length;
-    const ticketMedio = nVendas ? totalVendido / nVendas : 0;
-    return { totalVendido, totalIva, totalSubtotal, nVendas, ticketMedio };
-  }, [sales]);
-
-  const dailySeries = useMemo(() => {
-    const map = new Map<
-      string,
-      { date: string; total: number; iva: number; count: number }
-    >();
-    for (const s of sales) {
-      const d = String(s.created_at).slice(0, 10);
-      const prev = map.get(d) || { date: d, total: 0, iva: 0, count: 0 };
-      prev.total += Number(s.total || 0);
-      prev.iva += Number(s.iva_total || 0);
-      prev.count += 1;
-      map.set(d, prev);
-    }
-    return Array.from(map.values()).sort((a, b) =>
-      a.date.localeCompare(b.date),
-    );
-  }, [sales]);
-
-  const topProducts = useMemo(() => {
-    const map = new Map<
-      string,
-      { name: string; qty: number; revenue: number }
-    >();
-    for (const it of items) {
-      const k = it.product_name || "—";
-      const prev = map.get(k) || { name: k, qty: 0, revenue: 0 };
-      prev.qty += Number(it.quantity || 0);
-      prev.revenue += Number(it.line_total || 0);
-      map.set(k, prev);
-    }
-    return Array.from(map.values())
-      .sort((a, b) => b.revenue - a.revenue)
-      .slice(0, 10);
-  }, [items]);
-
-  const topSuppliers = useMemo(() => {
-    const map = new Map<string, { id: string; total: number; count: number }>();
-    for (const s of sales) {
-      const k = s.supplier_id;
-      const prev = map.get(k) || { id: k, total: 0, count: 0 };
-      prev.total += Number(s.total || 0);
-      prev.count += 1;
-      map.set(k, prev);
-    }
-    const nameById = new Map(suppliers.map((x: any) => [x.id, x.name]));
-    return Array.from(map.values())
-      .map((x) => ({ ...x, name: nameById.get(x.id) || "—" }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 8);
-  }, [sales, suppliers]);
+  const panel = panelQuery.data;
+  const kpis = {
+    totalVendido: panel?.kpis.total ?? 0,
+    totalIva: panel?.kpis.iva ?? 0,
+    totalSubtotal: panel?.kpis.subtotal ?? 0,
+    nVendas: panel?.kpis.vendas ?? 0,
+    ticketMedio: panel?.kpis.ticket_medio ?? 0,
+  };
+  const dailySeries = (panel?.diario ?? []).map((d) => ({ date: d.dia, total: d.total, iva: d.iva, count: d.vendas }));
+  const topProducts = (panel?.top_produtos ?? []).map((p) => ({ name: p.nome, qty: p.quantidade, revenue: p.receita }));
+  const topSuppliers = (panel?.fornecedores ?? []).map((f) => ({ id: f.id, name: f.nome, total: f.total, count: f.vendas }));
 
   const exportCSV = () => {
     const rows = [
@@ -214,7 +120,7 @@ const Mosap3PayPainelVendas = () => {
       ...dailySeries.map((d) => [
         d.date,
         String(d.count),
-        fmtKz((d as any).total - d.iva),
+        fmtKz(d.total - d.iva),
         fmtKz(d.iva),
         fmtKz(d.total),
       ]),
@@ -231,8 +137,8 @@ const Mosap3PayPainelVendas = () => {
     URL.revokeObjectURL(url);
   };
 
-  const loading = salesQuery.isLoading || itemsQuery.isLoading;
-  const error = salesQuery.error || itemsQuery.error;
+  const loading = panelQuery.isLoading;
+  const error = panelQuery.error;
 
   return (
     <div className="p-6 space-y-6">
@@ -250,7 +156,7 @@ const Mosap3PayPainelVendas = () => {
           variant="outline"
           size="sm"
           onClick={exportCSV}
-          disabled={!sales.length}
+          disabled={!dailySeries.length}
         >
           <FileDown className="h-4 w-4 mr-2" /> Exportar CSV
         </Button>
@@ -299,19 +205,7 @@ const Mosap3PayPainelVendas = () => {
           </div>
           <div className="space-y-1.5">
             <Label>Fornecedor</Label>
-            <Select value={supplierId} onValueChange={setSupplierId}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">Todos</SelectItem>
-                {suppliers.map((s: any) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <FiltroFornecedor value={supplierId} onChange={setSupplierId} />
           </div>
           <div className="space-y-1.5">
             <Label>Estado pagamento</Label>
@@ -320,12 +214,12 @@ const Mosap3PayPainelVendas = () => {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">Todos</SelectItem>
-                <SelectItem value="pago">Concluída</SelectItem>
+                <SelectItem value="all">Válidas (pendentes, parciais e pagas)</SelectItem>
+                <SelectItem value="pago">Paga</SelectItem>
                 <SelectItem value="pendente">Pendente</SelectItem>
-                <SelectItem value="parcial">Parcial</SelectItem>
-                <SelectItem value="em_atraso">Em atraso</SelectItem>
-                <SelectItem value="cancelado">Cancelado</SelectItem>
+                <SelectItem value="parcial">Paga parcialmente</SelectItem>
+                <SelectItem value="expirada">Expirada</SelectItem>
+                <SelectItem value="cancelada">Cancelada</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -391,7 +285,7 @@ const Mosap3PayPainelVendas = () => {
                     />
                     <XAxis dataKey="date" tick={{ fontSize: 11 }} />
                     <YAxis tick={{ fontSize: 11 }} />
-                    <Tooltip formatter={(v: any) => `${fmtKz(Number(v))} Kz`} />
+                    <Tooltip formatter={(v: number | string) => `${fmtKz(Number(v))} Kz`} />
                     <Line
                       type="monotone"
                       dataKey="total"
@@ -447,7 +341,7 @@ const Mosap3PayPainelVendas = () => {
                           width={130}
                         />
                         <Tooltip
-                          formatter={(v: any) => `${fmtKz(Number(v))} Kz`}
+                          formatter={(v: number | string) => `${fmtKz(Number(v))} Kz`}
                         />
                         <Bar
                           dataKey="revenue"

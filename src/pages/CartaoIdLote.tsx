@@ -1,4 +1,5 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import { Search, Download, Loader2, CheckSquare, Square, CreditCard, CheckCircle2, XCircle, AlertTriangle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,8 +12,11 @@ import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
-import { api } from "@/integrations/api/client";
-import { useFarmersList } from "@/hooks/useFarmersList";
+import { getErrorMessage } from "@/integrations/api/client";
+import { farmersApi, FARMERS_MAX_PER_PAGE, FARMER_STATUSES, type ApiFarmer, type FarmerStatus } from "@/integrations/api/farmers";
+import { farmerCardsApi, type FarmerCardPrint } from "@/integrations/api/farmerCards";
+import { lookupsApi } from "@/integrations/api/lookups";
+import { useDebouncedValue } from "@/hooks/useServerTable";
 import FarmerIdCard, { FarmerCardData } from "@/components/cartao/FarmerIdCard";
 import { generateBatchPdf, DEFAULT_PRINT_LAYOUT, type PrintLayoutOptions } from "@/lib/cardExport";
 import PrintLayoutDialog from "@/components/cartao/PrintLayoutDialog";
@@ -25,15 +29,21 @@ interface FarmerResult {
   error?: string;
 }
 
+/** Máximo de agricultores por lote (limite da API). */
+const MAX_BATCH = 500;
+const PAGE_SIZE = FARMERS_MAX_PER_PAGE;
+
 const CartaoIdLote = () => {
-  const { farmers, loading: farmersLoading } = useFarmersList();
   const [search, setSearch] = useState("");
   const [filterProvince, setFilterProvince] = useState("all");
   const [filterStatus, setFilterStatus] = useState("all");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [page, setPage] = useState(1);
+  // Seleccionados por id (mantém-se entre páginas e filtros).
+  const [selectedMap, setSelectedMap] = useState<Map<string, { code: string; name: string }>>(new Map());
   const [generating, setGenerating] = useState(false);
   const [printLayout, setPrintLayout] = useState<PrintLayoutOptions>(DEFAULT_PRINT_LAYOUT);
   const renderContainerRef = useRef<HTMLDivElement>(null);
+  const debSearch = useDebouncedValue(search, 300);
 
   // Progress state
   const [progressVisible, setProgressVisible] = useState(false);
@@ -42,32 +52,47 @@ const CartaoIdLote = () => {
   const [progressTotal, setProgressTotal] = useState(0);
   const [results, setResults] = useState<FarmerResult[]>([]);
 
-  const provinces = [...new Set(farmers.map((f) => f.province).filter(Boolean))].sort();
-
-  const filtered = farmers.filter((f) => {
-    if (f.status === "Removido") return false;
-    if (filterProvince !== "all" && f.province !== filterProvince) return false;
-    if (filterStatus !== "all" && f.status !== filterStatus) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      return f.full_name.toLowerCase().includes(q) || f.code.toLowerCase().includes(q);
-    }
-    return true;
+  const { data: provinces = [] } = useQuery({
+    queryKey: ["lookups", "provinces"],
+    staleTime: 10 * 60_000,
+    queryFn: () => lookupsApi.provinces(),
   });
 
+  const listQuery = useQuery({
+    queryKey: ["cartao-lote-farmers", debSearch, filterProvince, filterStatus, page],
+    placeholderData: keepPreviousData,
+    queryFn: () => farmersApi.list({
+      search: debSearch.trim() || undefined,
+      province_id: filterProvince === "all" ? undefined : filterProvince,
+      status: filterStatus === "all" ? undefined : (filterStatus as FarmerStatus),
+      page,
+      per_page: PAGE_SIZE,
+    }),
+  });
+  const farmersLoading = listQuery.isLoading;
+  const filtered = listQuery.data?.data ?? [];
+  const total = listQuery.data?.meta.total ?? 0;
+  const lastPage = listQuery.data?.meta.last_page ?? 1;
+
+  useEffect(() => { setPage(1); }, [debSearch, filterProvince, filterStatus]);
+
+  const selected = selectedMap;
+  const pageAllSelected = filtered.length > 0 && filtered.every((f) => selected.has(f.id));
+
   const toggleAll = () => {
-    if (selected.size === filtered.length) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(filtered.map((f) => f.code)));
-    }
+    setSelectedMap((prev) => {
+      const next = new Map(prev);
+      if (pageAllSelected) filtered.forEach((f) => next.delete(f.id));
+      else filtered.forEach((f) => next.set(f.id, { code: f.code, name: f.full_name }));
+      return next;
+    });
   };
 
-  const toggle = (code: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(code)) next.delete(code);
-      else next.add(code);
+  const toggle = (f: ApiFarmer) => {
+    setSelectedMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(f.id)) next.delete(f.id);
+      else next.set(f.id, { code: f.code, name: f.full_name });
       return next;
     });
   };
@@ -88,80 +113,48 @@ const CartaoIdLote = () => {
       toast.error("Selecione pelo menos um agricultor");
       return;
     }
+    if (selected.size > MAX_BATCH) {
+      toast.error(`No máximo ${MAX_BATCH} agricultores por lote`);
+      return;
+    }
 
-    const selectedFarmers = farmers.filter((f) => selected.has(f.code));
+    const selectedFarmers = Array.from(selected.entries()).map(([id, f]) => ({ id, ...f }));
     const total = selectedFarmers.length;
 
-    // Init progress
-    const initResults: FarmerResult[] = selectedFarmers.map((f) => ({
-      code: f.code,
-      name: f.full_name,
-      status: "pending",
-    }));
-    setResults(initResults);
+    setResults(selectedFarmers.map((f) => ({ code: f.code, name: f.name, status: "processing" })));
     setProgressTotal(total);
     setProgressCurrent(0);
     setProgressPhase("db");
     setProgressVisible(true);
     setGenerating(true);
 
-    const updateResult = (code: string, patch: Partial<FarmerResult>) => {
-      setResults((prev) => prev.map((r) => (r.code === code ? { ...r, ...patch } : r)));
-    };
-
     try {
-      // Phase 1: DB — gerar todos os cartões numa única chamada (RPC em lote)
-      const codes = selectedFarmers.map((f) => f.code);
-      selectedFarmers.forEach((f) => updateResult(f.code, { status: "processing" }));
-
-      const tokens: Map<string, string> = new Map();
-      let batchData: Array<{ farmer_code: string; card_token: string }> = [];
+      // Fase 1: a API gera (ou reaproveita) os cartões e devolve os dados de impressão.
+      let printData: FarmerCardPrint[];
       try {
-        batchData = await api.post<Array<{ farmer_code: string; card_token: string }>>(
-          "/rpc/generate-farmer-cards-batch", { _codes: codes }
-        );
-      } catch (batchErr: any) {
-        selectedFarmers.forEach((f) =>
-          updateResult(f.code, { status: "error", error: batchErr.message })
-        );
+        printData = await farmerCardsApi.batch(selectedFarmers.map((f) => f.id));
+      } catch (batchErr) {
+        const message = getErrorMessage(batchErr);
+        setResults((prev) => prev.map((r) => ({ ...r, status: "error", error: message })));
         throw batchErr;
       }
 
-      for (const row of (batchData || [])) {
-        tokens.set(row.farmer_code, row.card_token);
-        updateResult(row.farmer_code, { status: "success" });
-      }
-      // Marcar como erro qualquer agricultor sem token retornado
-      selectedFarmers.forEach((f) => {
-        if (!tokens.has(f.code)) updateResult(f.code, { status: "error", error: "Cartão não retornado" });
-      });
-      setProgressCurrent(selectedFarmers.length);
+      const byCode = new Map(printData.map((d) => [d.code, d]));
+      setResults((prev) => prev.map((r) => (byCode.has(r.code)
+        ? { ...r, status: "success" }
+        : { ...r, status: "error", error: "Cartão não retornado" })));
+      setProgressCurrent(total);
 
-      // Phase 2: Render cards off-screen
+      // Fase 2: render dos cartões fora do ecrã
       setProgressPhase("render");
       setProgressCurrent(0);
-      const successfulFarmers = selectedFarmers.filter((f) => tokens.has(f.code));
-      setProgressTotal(successfulFarmers.length);
+      setProgressTotal(printData.length);
 
-      if (successfulFarmers.length === 0) {
+      if (printData.length === 0) {
         toast.error("Nenhum cartão gerado com sucesso");
         setProgressPhase("done");
         setGenerating(false);
         return;
-      }
-
-      // Pré-fetch dos extensionistas (nome + telefone) em uma única chamada
-      const uniqueRegisteredBy = Array.from(
-        new Set(successfulFarmers.map((f) => f.registered_by).filter(Boolean) as string[])
-      );
-      const registeredByMap = new Map<string, { name: string | null; phone: string | null }>();
-      if (uniqueRegisteredBy.length > 0) {
-        const profsRes = await api.get<{ data: Array<{ user_id: string; full_name: string | null; phone: string | null }> }>(
-          "/profile", { user_id_in: uniqueRegisteredBy.join(",") }
-        );
-        for (const p of (profsRes.data || [])) {
-          registeredByMap.set(p.user_id, { name: p.full_name, phone: p.phone });
-        }
       }
 
       const container = renderContainerRef.current;
@@ -170,9 +163,9 @@ const CartaoIdLote = () => {
 
       const cardElements: { front: HTMLElement; back: HTMLElement }[] = [];
 
-      for (let i = 0; i < successfulFarmers.length; i++) {
-        const f = successfulFarmers[i];
-        const token = tokens.get(f.code)!;
+      for (let i = 0; i < printData.length; i++) {
+        const f = printData[i];
+        const token = f.card_token;
 
         const wrapper = document.createElement("div");
         wrapper.style.position = "absolute";
@@ -190,23 +183,22 @@ const CartaoIdLote = () => {
 
         const { createRoot } = await import("react-dom/client");
 
-        const rb = f.registered_by ? registeredByMap.get(f.registered_by) : null;
         const farmerData: FarmerCardData = {
           code: f.code,
           full_name: f.full_name,
           province: f.province,
           municipality: f.municipality,
           school: f.school,
+          gender: f.gender,
           bi: f.bi,
           phone: f.phone,
-          status: f.status,
-          patec: f.patec,
+          status: f.status ?? undefined,
+          patec: f.patec != null && f.patec !== "" ? Number(f.patec) : null,
           valor_recebido: f.valor_recebido,
           saldo_final: f.saldo_final,
-          registered_by_name: rb?.name || null,
-          registered_by_phone: rb?.phone || null,
+          registered_by_name: f.registered_by_name,
+          registered_by_phone: f.registered_by_phone,
         };
-
 
         const frontRoot = createRoot(frontDiv);
         frontRoot.render(
@@ -248,17 +240,16 @@ const CartaoIdLote = () => {
       URL.revokeObjectURL(url);
 
       setProgressPhase("done");
-      toast.success(`${successfulFarmers.length} cartões gerados com sucesso`);
-      if (errorCount > 0) {
-        toast.warning(`${errorCount} cartões falharam — veja o relatório`);
+      toast.success(`${printData.length} cartões gerados com sucesso`);
+      if (printData.length < total) {
+        toast.warning(`${total - printData.length} cartões falharam — veja o relatório`);
       }
-    } catch (err: any) {
-      console.error(err);
-      toast.error("Erro fatal ao gerar cartões em lote");
+    } catch (err) {
+      toast.error(getErrorMessage(err));
       setProgressPhase("done");
     }
     setGenerating(false);
-  }, [selected, farmers, printLayout]);
+  }, [selected, printLayout]);
 
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="space-y-6 p-4 md:p-6">
@@ -353,16 +344,14 @@ const CartaoIdLote = () => {
           <SelectTrigger className="w-44"><SelectValue placeholder="Província" /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">Todas Províncias</SelectItem>
-            {provinces.map((p) => <SelectItem key={p} value={p!}>{p}</SelectItem>)}
+            {provinces.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
           </SelectContent>
         </Select>
         <Select value={filterStatus} onValueChange={setFilterStatus}>
           <SelectTrigger className="w-36"><SelectValue placeholder="Estado" /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">Todos</SelectItem>
-            <SelectItem value="Aprovado">Aprovado</SelectItem>
-            <SelectItem value="Pendente">Pendente</SelectItem>
-            <SelectItem value="Validado">Validado</SelectItem>
+            {FARMER_STATUSES.map((st) => <SelectItem key={st} value={st}>{st}</SelectItem>)}
           </SelectContent>
         </Select>
       </div>
@@ -371,17 +360,20 @@ const CartaoIdLote = () => {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Button variant="outline" size="sm" onClick={toggleAll}>
-            {selected.size === filtered.length && filtered.length > 0 ? (
-              <><CheckSquare className="h-4 w-4 mr-1" /> Desmarcar Todos</>
+            {pageAllSelected ? (
+              <><CheckSquare className="h-4 w-4 mr-1" /> Desmarcar página</>
             ) : (
-              <><Square className="h-4 w-4 mr-1" /> Selecionar Todos ({filtered.length})</>
+              <><Square className="h-4 w-4 mr-1" /> Selecionar página ({filtered.length})</>
             )}
           </Button>
-          <span className="text-sm text-muted-foreground">{selected.size} seleccionados</span>
+          <span className="text-sm text-muted-foreground">{selected.size} seleccionados{selected.size > MAX_BATCH ? ` (máx. ${MAX_BATCH})` : ""}</span>
+          {selected.size > 0 && (
+            <Button variant="ghost" size="sm" onClick={() => setSelectedMap(new Map())}>Limpar selecção</Button>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <PrintLayoutDialog value={printLayout} onChange={setPrintLayout} />
-          <Button onClick={handleGenerate} disabled={generating || selected.size === 0}>
+          <Button onClick={handleGenerate} disabled={generating || selected.size === 0 || selected.size > MAX_BATCH}>
             {generating ? (
               <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> A gerar...</>
             ) : (
@@ -398,15 +390,15 @@ const CartaoIdLote = () => {
         <div className="rounded-lg border divide-y max-h-[60vh] overflow-y-auto">
           {filtered.map((f) => (
             <div
-              key={f.code}
-              className={`flex items-center gap-3 p-3 cursor-pointer hover:bg-muted/30 transition-colors ${selected.has(f.code) ? "bg-primary/5" : ""}`}
-              onClick={() => toggle(f.code)}
+              key={f.id}
+              className={`flex items-center gap-3 p-3 cursor-pointer hover:bg-muted/30 transition-colors ${selected.has(f.id) ? "bg-primary/5" : ""}`}
+              onClick={() => toggle(f)}
             >
-              <Checkbox checked={selected.has(f.code)} onCheckedChange={() => toggle(f.code)} />
+              <Checkbox checked={selected.has(f.id)} onClick={(e) => e.stopPropagation()} onCheckedChange={() => toggle(f)} />
               <CreditCard className="h-4 w-4 text-muted-foreground flex-shrink-0" />
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate">{f.full_name}</p>
-                <p className="text-xs text-muted-foreground">{f.code} — {f.province || "Sem província"}</p>
+                <p className="text-xs text-muted-foreground">{f.code} — {f.municipality?.province?.name || "Sem província"}</p>
               </div>
               <span className="text-xs text-muted-foreground">{f.status}</span>
             </div>
@@ -414,6 +406,17 @@ const CartaoIdLote = () => {
           {filtered.length === 0 && (
             <p className="p-6 text-center text-muted-foreground text-sm">Nenhum agricultor encontrado</p>
           )}
+        </div>
+      )}
+
+      {lastPage > 1 && (
+        <div className="flex items-center justify-between">
+          <span className="text-sm text-muted-foreground">{total.toLocaleString("pt-AO")} agricultores</span>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Anterior</Button>
+            <span className="text-sm text-muted-foreground">{page} / {lastPage}</span>
+            <Button variant="outline" size="sm" disabled={page >= lastPage} onClick={() => setPage((p) => p + 1)}>Próximo</Button>
+          </div>
         </div>
       )}
 

@@ -16,7 +16,12 @@ export interface PagamentoDto {
   estado: EstadoPagamento;
   valor: number;
   numero_parcela: number;
+  /** Motivo em português (ex.: o produtor cancelou o pedido no telemóvel). */
   mensagem: string | null;
+  /** Resultado original da Unitel quando o pagamento falha (ex.: "401901"). */
+  codigo_resultado?: string | null;
+  /** Texto original da Unitel (ex.: "You have cancelled the request."). */
+  detalhe?: string | null;
   transaccao_unitel: string | null;
   /** Estado do estorno, se a venda expirou ou foi cancelada depois de paga. */
   estorno?: string | null;
@@ -32,6 +37,9 @@ export interface LimitesHoje {
   valor_maximo_dia?: number;
   valor_usado_hoje?: number;
   valor_restante_hoje?: number;
+  /** Plafond diário de compras (valor_maximo_dia): já comprado hoje e o que resta, em todos os fornecedores. */
+  compras_hoje?: number;
+  compra_restante_hoje?: number;
   dia: string;
 }
 
@@ -275,7 +283,29 @@ async function chamar<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Relatório por vendedor (portal do fornecedor), agregado na API. */
+export interface RelatorioVendedoresDto {
+  periodo: { de: string; ate: string };
+  totais: { vendedores: number; vendas: number; total: number };
+  por_vendedor: { vendedor_id: string | null; vendedor: string; vendas: number; total: number }[];
+  por_dia: { dia: string; vendedor_id: string | null; vendedor: string; vendas: number; total: number }[];
+}
+
+/** Painel de vendas do backoffice, agregado na API. */
+export interface PainelVendasDto {
+  periodo: { de: string; ate: string };
+  kpis: { vendas: number; total: number; iva: number; subtotal: number; ticket_medio: number };
+  diario: { dia: string; vendas: number; total: number; iva: number }[];
+  top_produtos: { nome: string; unidade: string; quantidade: number; receita: number }[];
+  fornecedores: { id: string; nome: string; vendas: number; total: number }[];
+}
+
 export const vendasApi = {
+  /** Só a conta do fornecedor. Sem estado: pendentes, parciais e pagas. */
+  relatorioVendedores(params: { de: string; ate: string; vendedor?: string; estado?: string }): Promise<RelatorioVendedoresDto> {
+    return chamar(() => api.get<{ data: RelatorioVendedoresDto }>("/vendas/relatorio/vendedores", params)).then((r) => r.data);
+  },
+
   /** Pesquisa por código, BI, telefone ou nome (mín. 3 caracteres). */
   produtores(search: string): Promise<ProdutorPos[]> {
     return chamar(() => api.get<{ data: ProdutorPos[] }>("/vendas/produtores", { search })).then((r) => r.data);
@@ -402,6 +432,10 @@ export type FiltrosFacturas = {
  * e registar séries faz-se no portal do fornecedor.
  */
 export const backofficeVendasApi = {
+  /** Indicadores, evolução diária, top produtos e fornecedores (sem estado: pendentes, parciais e pagas). */
+  painel(params: { de: string; ate: string; estado?: string; supplier_id?: string }): Promise<PainelVendasDto> {
+    return chamar(() => api.get<{ data: PainelVendasDto }>("/sales/painel", params)).then((r) => r.data);
+  },
   listar(params: FiltrosVendas): Promise<PaginaVendas> {
     return chamar(() => api.get<PaginaVendas>("/sales", params));
   },

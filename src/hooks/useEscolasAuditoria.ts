@@ -86,6 +86,6 @@ export function useAuditoriaOrphans(page: number, perPage = 10) {
 // reaproveita o mesmo endpoint paginado pedindo tudo de uma vez (o backend
 // já tem o resultado completo em cache, por isso isto não repete o cálculo).
 export async function fetchAllAuditRows<T>(tab: "duplicates" | "similar" | "orphans"): Promise<T[]> {
-  const res = await api.get<Paginated<T>>(`/school-audit/${tab}`, { page: 1, per_page: 1_000_000 });
+  const res = await api.get<Paginated<T>>(`/school-audit/${tab}`, { page: 1, per_page: 10_000 });
   return res.data;
 }

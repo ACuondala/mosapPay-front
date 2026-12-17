@@ -6,11 +6,14 @@ import { Download, Printer, RefreshCw, Loader2, Clock, CreditCard, CheckCircle2,
 import { toast } from "sonner";
 import FarmerIdCard, { FarmerCardData } from "@/components/cartao/FarmerIdCard";
 import { useFarmerCard } from "@/hooks/useFarmerCard";
+import { getErrorMessage } from "@/integrations/api/client";
 import { downloadCardPdf, downloadCardPng, DEFAULT_PRINT_LAYOUT, type PrintLayoutOptions } from "@/lib/cardExport";
 import PrintLayoutDialog from "@/components/cartao/PrintLayoutDialog";
 import DeviceManagerDialog from "@/components/device/DeviceManagerDialog";
 
 interface Props {
+  /** id (UUID) do agricultor na API */
+  farmerId?: string;
   farmerCode?: string;
   farmerInfo: any;
   signedPhotos?: Record<string, string> | null;
@@ -24,8 +27,8 @@ const statusColor: Record<string, string> = {
   Revogado: "bg-destructive/10 text-destructive",
 };
 
-const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
-  const { card, logs, loading, generateCard, updateStatus, regenerateToken } = useFarmerCard(farmerCode);
+const FarmerCardTab = ({ farmerId, farmerCode, farmerInfo, signedPhotos }: Props) => {
+  const { card, print, logs, loading, busy, generateCard, updateStatus, regenerateToken } = useFarmerCard(farmerId);
   const cardRef = useRef<HTMLDivElement>(null);
   const [exporting, setExporting] = useState(false);
   const [printLayout, setPrintLayout] = useState<PrintLayoutOptions>(DEFAULT_PRINT_LAYOUT);
@@ -44,17 +47,24 @@ const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
     gender: farmerInfo?.gender,
     bi: farmerInfo?.bi,
     phone: farmerInfo?.phone,
-    patec: null,
+    patec: print?.patec != null && print.patec !== "" ? Number(print.patec) : null,
     status: farmerInfo?.status,
     registered_by_name: farmerInfo?.registeredByName,
     registered_by_phone: farmerInfo?.registeredByPhone,
   };
 
 
-  const handleGenerate = async () => {
-    await generateCard();
-    toast.success("Cartão gerado com sucesso");
+  // Executa a acção no servidor e mostra o resultado (ou o erro da API).
+  const run = async (action: () => Promise<unknown>, success: string) => {
+    try {
+      await action();
+      toast.success(success);
+    } catch (err) {
+      toast.error(getErrorMessage(err));
+    }
   };
+
+  const handleGenerate = () => run(generateCard, "Cartão gerado com sucesso");
 
   const handleDownloadPdf = async () => {
     if (!cardRef.current || !card) return;
@@ -82,9 +92,16 @@ const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
     setExporting(false);
   };
 
-  const handleRegenerate = async () => {
-    await regenerateToken();
-    toast.success("Token regenerado — novo cartão criado");
+  const handleRegenerate = () => {
+    if (!window.confirm("Regenerar o QR revoga o cartão actual. Continuar?")) return;
+    return run(regenerateToken, "Token regenerado — novo cartão criado");
+  };
+
+  const handleRevoke = () => {
+    const reason = window.prompt("Motivo da revogação:", "Revogado manualmente");
+    if (reason === null) return;
+    if (!reason.trim()) { toast.error("Indique o motivo da revogação."); return; }
+    return run(() => updateStatus("Revogado", reason.trim()), "Cartão revogado");
   };
 
   return (
@@ -116,20 +133,20 @@ const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
               <Download className="h-4 w-4 mr-1" /> PNG
             </Button>
             {card.status === "Gerado" && (
-              <Button variant="outline" size="sm" onClick={() => { updateStatus("Impresso"); toast.success("Marcado como impresso"); }}>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => updateStatus("Impresso"), "Marcado como impresso")}>
                 <Printer className="h-4 w-4 mr-1" /> Marcar Impresso
               </Button>
             )}
             {card.status === "Impresso" && (
-              <Button variant="outline" size="sm" onClick={() => { updateStatus("Entregue"); toast.success("Marcado como entregue"); }}>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => updateStatus("Entregue"), "Marcado como entregue")}>
                 <CheckCircle2 className="h-4 w-4 mr-1" /> Marcar Entregue
               </Button>
             )}
-            <Button variant="outline" size="sm" onClick={handleRegenerate}>
+            <Button variant="outline" size="sm" disabled={busy} onClick={handleRegenerate}>
               <RefreshCw className="h-4 w-4 mr-1" /> Regenerar QR
             </Button>
             {card.status !== "Revogado" && (
-              <Button variant="destructive" size="sm" onClick={() => { updateStatus("Revogado", "Revogado manualmente"); toast.success("Cartão revogado"); }}>
+              <Button variant="destructive" size="sm" disabled={busy} onClick={handleRevoke}>
                 <XCircle className="h-4 w-4 mr-1" /> Revogar
               </Button>
             )}
@@ -139,7 +156,7 @@ const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
         <div className="text-center py-8 space-y-4">
           <CreditCard className="h-12 w-12 text-muted-foreground mx-auto" />
           <p className="text-muted-foreground">Este agricultor ainda não tem cartão de identificação.</p>
-          <Button onClick={handleGenerate}>
+          <Button onClick={handleGenerate} disabled={busy || !farmerId}>
             <CreditCard className="h-4 w-4 mr-2" /> Gerar Cartão ID
           </Button>
         </div>
@@ -158,9 +175,10 @@ const FarmerCardTab = ({ farmerCode, farmerInfo, signedPhotos }: Props) => {
               {logs.map((log) => (
                 <div key={log.id} className="flex items-center gap-2 text-xs">
                   <span className="text-muted-foreground w-28 flex-shrink-0">
-                    {new Date(log.created_at).toLocaleString("pt-AO")}
+                    {log.created_at ? new Date(log.created_at).toLocaleString("pt-AO") : "—"}
                   </span>
                   <Badge variant="outline" className="capitalize">{log.action}</Badge>
+                  {log.performed_by && <span className="text-muted-foreground truncate">{log.performed_by}</span>}
                 </div>
               ))}
             </div>

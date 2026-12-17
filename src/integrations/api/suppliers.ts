@@ -216,7 +216,6 @@ export interface ProductPayload {
   tax_exemption_code?: string | null;
   stock?: number;
   min_stock?: number;
-  max_per_farmer_per_season?: number | null;
   status?: ProductStatus;
 }
 
@@ -356,6 +355,10 @@ export const suppliersApi = {
   },
   posPage(supplierId: string, params: SupplierListParams): Promise<PaginatedResponse<ApiSupplierPos>> {
     return api.get<PaginatedResponse<ApiSupplierPos>>(`${base(supplierId)}/pos`, { ...params });
+  },
+  /** Limite por produtor/época (só o backoffice; null = sem limite). */
+  async setProductLimit(supplierId: string, productId: string, limit: number | null): Promise<ApiSupplierProduct> {
+    return (await api.patch<{ data: ApiSupplierProduct }>(`${base(supplierId)}/products/${productId}/limit`, { max_per_farmer_per_season: limit })).data;
   },
   productsPage(supplierId: string, params: SupplierListParams): Promise<ProductsPage> {
     return api.get<ProductsPage>(`${base(supplierId)}/products`, { ...params });

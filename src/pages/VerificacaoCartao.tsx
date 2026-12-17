@@ -1,20 +1,12 @@
 import { useParams } from "react-router-dom";
 import { useEffect, useState } from "react";
-import { api } from "@/integrations/api/client";
+import { farmerCardsApi, type CardVerification } from "@/integrations/api/farmerCards";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { CheckCircle2, XCircle, ShieldCheck, Loader2 } from "lucide-react";
 import { mosapLogo, LOGO_SIZES } from "@/config/brand";
 
-interface VerificationData {
-  farmer_name: string;
-  farmer_code: string;
-  status: string;
-  province: string | null;
-  has_credit: boolean;
-  card_status: string;
-  updated_at: string;
-}
+type VerificationData = CardVerification;
 
 const VerificacaoCartao = () => {
   const { token } = useParams<{ token: string }>();
@@ -26,15 +18,9 @@ const VerificacaoCartao = () => {
     if (!token) { setNotFound(true); setLoading(false); return; }
 
     async function verify() {
-      // Public token verification via dedicated RPC (no anon SELECT exposure)
+      // Verificação pública pelo token do QR (a API só devolve o mínimo).
       try {
-        const rows = await api.post<VerificationData[]>("/rpc/public-verify-farmer-card", { _token: token });
-        if (!rows || rows.length === 0) {
-          setNotFound(true);
-          setLoading(false);
-          return;
-        }
-        setData(rows[0]);
+        setData(await farmerCardsApi.verify(token!));
         setLoading(false);
       } catch {
         setNotFound(true);
@@ -124,7 +110,7 @@ const VerificacaoCartao = () => {
             <div className="flex justify-between">
               <span className="text-muted-foreground">Última actualização:</span>
               <span className="text-xs">
-                {new Date(data!.updated_at).toLocaleString("pt-AO")}
+                {data!.updated_at ? new Date(data!.updated_at).toLocaleString("pt-AO") : "—"}
               </span>
             </div>
           </div>

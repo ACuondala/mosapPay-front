@@ -386,7 +386,7 @@ export default function RevisaoInferencias() {
                           <TableCell>
                             <div className="font-medium">{r.full_name}</div>
                             <div className="text-xs text-muted-foreground">
-                              <Link to={`/agricultor/${r.code}`} className="inline-flex items-center gap-1 hover:underline">
+                              <Link to={`/agricultores/${r.code}`} className="inline-flex items-center gap-1 hover:underline">
                                 {r.code} <ExternalLink className="h-3 w-3" />
                               </Link>
                               {r.phone && <> • {r.phone}</>}

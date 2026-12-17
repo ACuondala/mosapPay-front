@@ -50,7 +50,11 @@ export default function SupplierDetail({ supplierId, onBack }: { supplierId: str
     queryFn: () => suppliersApi.get(supplierId),
   });
   // Só consulta: sem vendedores, e o histórico do stock só com a empresa aprovada.
-  const catalogSource = useMemo(() => backofficeSource(supplierId, supplier?.status === "ativo"), [supplierId, supplier?.status]);
+  const canSetLimit = hasPermission("suppliers.update");
+  const catalogSource = useMemo(
+    () => backofficeSource(supplierId, supplier?.status === "ativo", canSetLimit),
+    [supplierId, supplier?.status, canSetLimit],
+  );
 
   const [editOpen, setEditOpen] = useState(false);
   const [deactivateOpen, setDeactivateOpen] = useState(false);

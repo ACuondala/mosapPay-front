@@ -1,104 +1,93 @@
 import { useState, useEffect, useRef } from "react";
-import { useOutletContext } from "react-router-dom";
-import { api } from "@/integrations/api/client";
+import { useQueryClient } from "@tanstack/react-query";
+import { getErrorMessage, getFieldErrors } from "@/integrations/api/client";
+import { supplierPortalApi } from "@/integrations/api/supplierPortal";
+import type { ApiSupplier } from "@/integrations/api/suppliers";
+import { usePortal } from "@/components/fornecedor/portalContext";
+import { PORTAL_KEY } from "@/components/fornecedores/catalogSource";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { toast } from "sonner";
-import { Camera, Save, Building2, MapPin, Phone, Mail, FileText, Loader2 } from "lucide-react";
+import { Camera, Save, Building2, MapPin, Phone, Mail, FileText, Loader2, User, Trash2, Lock } from "lucide-react";
 import { compressImage } from "@/lib/imageCompression";
-import { useProvinceMunicipalities } from "@/hooks/useProvinceMunicipalities";
 import PageHeader from "@/components/PageHeader";
 
-interface Supplier {
-  id: string;
-  name: string;
-  status: string;
-}
-
-interface SupplierFull {
-  id: string;
-  name: string;
-  nif: string | null;
-  phone: string | null;
-  email: string | null;
-  address: string | null;
-  province: string | null;
-  municipality: string | null;
-  logo_url: string | null;
-  shortcode: string | null;
-  status: string;
-}
-
+/**
+ * Perfil da empresa no portal. A conta do fornecedor altera os contactos e o
+ * logótipo; nome, NIF, shortcode e município são geridos pelo backoffice.
+ */
 const FornecedorPerfil = () => {
-  const { supplier } = useOutletContext<{ supplier: Supplier }>();
-  const [data, setData] = useState<SupplierFull | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { portal, isSeller } = usePortal();
+  const queryClient = useQueryClient();
+  const [data, setData] = useState<ApiSupplier | null>(portal?.supplier ?? null);
+  const [loading, setLoading] = useState(!portal);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [logoSrc, setLogoSrc] = useState<string | null>(null);
+  const [errors, setErrors] = useState<Record<string, string>>({});
   const fileRef = useRef<HTMLInputElement>(null);
+  const canEdit = !isSeller;
 
-  const [form, setForm] = useState({
-    name: "",
-    nif: "",
-    phone: "",
-    email: "",
-    address: "",
-    province: "",
-    municipality: "",
-    shortcode: "",
-  });
+  const [form, setForm] = useState({ contact_name: "", phone: "", email: "", address: "" });
 
-  // Cascading province → municipality
-  const { provinces: provinceOptions, municipalities: municipalityOptions } = useProvinceMunicipalities(form.province || undefined);
+  const fillForm = (s: ApiSupplier) => {
+    setData(s);
+    setForm({
+      contact_name: s.contact_name || "",
+      phone: s.phone || "",
+      email: s.email || "",
+      address: s.address || "",
+    });
+  };
 
   useEffect(() => {
-    const load = async () => {
-      const res = await api.get<{ data: SupplierFull[] }>("/supplier", { id: supplier.id }).catch(() => null);
-      const s = res?.data?.[0] ?? null;
-      if (s) {
-        setData(s);
-        setForm({
-          name: s.name || "",
-          nif: s.nif || "",
-          phone: s.phone || "",
-          email: s.email || "",
-          address: s.address || "",
-          province: s.province || "",
-          municipality: s.municipality || "",
-          shortcode: s.shortcode || "",
-        });
-      }
-      setLoading(false);
+    let cancelled = false;
+    supplierPortalApi.me()
+      .then((me) => { if (!cancelled) fillForm(me.supplier); })
+      .catch((err) => { if (!cancelled) toast.error(getErrorMessage(err)); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  // O logótipo é servido pela API com o token: carregado como blob.
+  const hasLogo = !!data?.logo_url;
+  const logoVersion = data?.updated_at;
+  useEffect(() => {
+    if (!hasLogo) { setLogoSrc(null); return; }
+    let url: string | null = null;
+    let cancelled = false;
+    supplierPortalApi.logoBlob().then((blob) => {
+      if (cancelled || !blob) return;
+      url = URL.createObjectURL(blob);
+      setLogoSrc(url);
+    });
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
     };
-    load();
-  }, [supplier.id]);
+  }, [hasLogo, logoVersion]);
+
+  const refreshPortal = () => queryClient.invalidateQueries({ queryKey: PORTAL_KEY });
 
   const handleSave = async () => {
     setSaving(true);
+    setErrors({});
     try {
-      await api.patch("/supplier/" + supplier.id, {
-        name: form.name,
-        nif: form.nif || null,
-        phone: form.phone || null,
-        email: form.email || null,
-        address: form.address || null,
-        province: form.province || null,
-        municipality: form.municipality || null,
-        shortcode: form.shortcode || null,
+      const updated = await supplierPortalApi.updateProfile({
+        contact_name: form.contact_name.trim() || null,
+        phone: form.phone.replace(/\s+/g, "") || null,
+        email: form.email.trim() || null,
+        address: form.address.trim() || null,
       });
+      fillForm(updated);
+      refreshPortal();
       toast.success("Informações actualizadas com sucesso");
-    } catch (error: any) {
-      toast.error("Erro ao guardar: " + (error.message || "tente novamente"));
+    } catch (err) {
+      setErrors(getFieldErrors(err));
+      toast.error(getErrorMessage(err));
     }
     setSaving(false);
   };
@@ -111,17 +100,28 @@ const FornecedorPerfil = () => {
     try {
       const compressed = await compressImage(file, 512, 0.8);
       const blob = await fetch(compressed).then((r) => r.blob());
-      const formData = new FormData();
-      formData.append("logo", blob, "logo.jpg");
-      const res = await api.post<{ data: { logo_url: string } }>("/supplier/" + supplier.id + "/logo", formData);
-      const logoUrl = res.data.logo_url + "?t=" + Date.now();
-      setData((prev) => (prev ? { ...prev, logo_url: logoUrl } : prev));
+      setData(await supplierPortalApi.uploadLogo(blob));
+      refreshPortal();
       toast.success("Logotipo actualizado");
-    } catch (err: any) {
-      toast.error("Erro ao carregar logotipo: " + err.message);
+    } catch (err) {
+      toast.error(getErrorMessage(err));
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  const handleLogoDelete = async () => {
+    if (!window.confirm("Remover o logotipo?")) return;
+    setUploading(true);
+    try {
+      setData(await supplierPortalApi.deleteLogo());
+      refreshPortal();
+      toast.success("Logotipo removido");
+    } catch (err) {
+      toast.error(getErrorMessage(err));
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -132,6 +132,13 @@ const FornecedorPerfil = () => {
       </div>
     );
   }
+
+  const readOnly = (label: string, value: string | null | undefined, icon?: React.ReactNode) => (
+    <div className="space-y-2">
+      <Label className="flex items-center gap-1.5">{icon}{label}</Label>
+      <Input value={value || "—"} disabled readOnly />
+    </div>
+  );
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -145,158 +152,134 @@ const FornecedorPerfil = () => {
         </CardHeader>
         <CardContent className="flex items-center gap-6">
           <div className="relative group">
-            {data?.logo_url ? (
-              <img
-                src={data.logo_url}
-                alt="Logo"
-                className="h-24 w-24 rounded-xl object-cover border border-border"
-              />
+            {logoSrc ? (
+              <img src={logoSrc} alt="Logo" className="h-24 w-24 rounded-xl object-cover border border-border" />
             ) : (
               <div className="h-24 w-24 rounded-xl bg-muted flex items-center justify-center border border-border">
                 <Building2 className="h-10 w-10 text-muted-foreground" />
               </div>
             )}
-            <button
-              onClick={() => fileRef.current?.click()}
-              disabled={uploading}
-              className="absolute inset-0 rounded-xl bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center"
-            >
-              {uploading ? (
-                <Loader2 className="h-6 w-6 text-white animate-spin" />
-              ) : (
-                <Camera className="h-6 w-6 text-white" />
-              )}
-            </button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={handleLogoUpload}
-            />
+            {canEdit && (
+              <button
+                onClick={() => fileRef.current?.click()}
+                disabled={uploading}
+                aria-label="Alterar logotipo"
+                className="absolute inset-0 rounded-xl bg-black/40 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity flex items-center justify-center"
+              >
+                {uploading ? <Loader2 className="h-6 w-6 text-white animate-spin" /> : <Camera className="h-6 w-6 text-white" />}
+              </button>
+            )}
+            <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleLogoUpload} />
           </div>
-          <div className="space-y-1">
-            <p className="text-sm font-medium">Clique na imagem para alterar</p>
-            <p className="text-xs text-muted-foreground">JPG, PNG — máx. 2 MB</p>
+          <div className="space-y-2">
+            {canEdit ? (
+              <>
+                <p className="text-sm font-medium">Clique na imagem para alterar</p>
+                <p className="text-xs text-muted-foreground">JPG, PNG ou WebP — máx. 2 MB</p>
+                {hasLogo && (
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-destructive" onClick={handleLogoDelete} disabled={uploading}>
+                    <Trash2 className="h-3.5 w-3.5 mr-1" /> Remover
+                  </Button>
+                )}
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground">Só a conta do fornecedor pode alterar o logotipo.</p>
+            )}
           </div>
         </CardContent>
       </Card>
 
-      {/* Info */}
+      {/* Dados geridos pelo backoffice */}
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Informações Gerais</CardTitle>
+          <CardDescription className="flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5" /> Nome, NIF, shortcode e localização são alterados pela administração.
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label className="flex items-center gap-1.5">
-                <Building2 className="h-3.5 w-3.5" /> Nome da Loja
-              </Label>
-              <Input
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="Nome comercial"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label className="flex items-center gap-1.5">
-                <FileText className="h-3.5 w-3.5" /> NIF
-              </Label>
-              <Input
-                value={form.nif}
-                onChange={(e) => setForm({ ...form, nif: e.target.value })}
-                placeholder="Número de Identificação Fiscal"
-              />
-            </div>
+            {readOnly("Nome da Loja", data?.name, <Building2 className="h-3.5 w-3.5" />)}
+            {readOnly("NIF", data?.nif, <FileText className="h-3.5 w-3.5" />)}
           </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {readOnly("Código curto (shortcode)", data?.shortcode)}
+            {readOnly("Localização", [data?.municipality?.name, data?.municipality?.province?.name].filter(Boolean).join(", "), <MapPin className="h-3.5 w-3.5" />)}
+          </div>
+        </CardContent>
+      </Card>
 
+      {/* Contactos (editáveis pela conta do fornecedor) */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Contactos</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="perfil-contacto" className="flex items-center gap-1.5">
+              <User className="h-3.5 w-3.5" /> Pessoa de contacto
+            </Label>
+            <Input
+              id="perfil-contacto"
+              value={form.contact_name}
+              onChange={(e) => setForm({ ...form, contact_name: e.target.value })}
+              placeholder="Nome do responsável"
+              disabled={!canEdit}
+            />
+            {errors.contact_name && <p className="text-xs text-destructive">{errors.contact_name}</p>}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
-              <Label className="flex items-center gap-1.5">
+              <Label htmlFor="perfil-telefone" className="flex items-center gap-1.5">
                 <Phone className="h-3.5 w-3.5" /> Telefone
               </Label>
               <Input
+                id="perfil-telefone"
                 value={form.phone}
                 onChange={(e) => setForm({ ...form, phone: e.target.value })}
                 placeholder="+244 9XX XXX XXX"
+                disabled={!canEdit}
               />
+              {errors.phone && <p className="text-xs text-destructive">{errors.phone}</p>}
             </div>
             <div className="space-y-2">
-              <Label className="flex items-center gap-1.5">
+              <Label htmlFor="perfil-email" className="flex items-center gap-1.5">
                 <Mail className="h-3.5 w-3.5" /> Email
               </Label>
               <Input
+                id="perfil-email"
                 type="email"
                 value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })}
                 placeholder="loja@exemplo.co.ao"
+                disabled={!canEdit}
               />
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <Label>Código curto (shortcode)</Label>
-            <Input
-              value={form.shortcode}
-              onChange={(e) => setForm({ ...form, shortcode: e.target.value })}
-              placeholder="Ex: AGR01"
-              maxLength={10}
-            />
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Location */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <MapPin className="h-4 w-4" /> Localização
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label>Província</Label>
-              <Select value={form.province} onValueChange={(v) => setForm({ ...form, province: v, municipality: "" })}>
-                <SelectTrigger><SelectValue placeholder="Selecionar província" /></SelectTrigger>
-                <SelectContent>
-                  {provinceOptions.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>Município</Label>
-              <Select value={form.municipality} onValueChange={(v) => setForm({ ...form, municipality: v })} disabled={!form.province}>
-                <SelectTrigger><SelectValue placeholder={form.province ? "Selecionar município" : "Selecione a província primeiro"} /></SelectTrigger>
-                <SelectContent>
-                  {municipalityOptions.map((m) => (
-                    <SelectItem key={m.id} value={m.name}>{m.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {errors.email && <p className="text-xs text-destructive">{errors.email}</p>}
             </div>
           </div>
           <div className="space-y-2">
-            <Label>Endereço</Label>
+            <Label htmlFor="perfil-endereco">Endereço</Label>
             <Textarea
+              id="perfil-endereco"
               value={form.address}
               onChange={(e) => setForm({ ...form, address: e.target.value })}
               placeholder="Rua, bairro, referência..."
               rows={3}
+              disabled={!canEdit}
             />
+            {errors.address && <p className="text-xs text-destructive">{errors.address}</p>}
           </div>
         </CardContent>
       </Card>
 
-      <div className="flex justify-end">
-        <Button onClick={handleSave} disabled={saving || !form.name}>
-          {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
-          Guardar Alterações
-        </Button>
-      </div>
+      {canEdit && (
+        <div className="flex justify-end">
+          <Button onClick={handleSave} disabled={saving}>
+            {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
+            Guardar Alterações
+          </Button>
+        </div>
+      )}
     </div>
   );
 };

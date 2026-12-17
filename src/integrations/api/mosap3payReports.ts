@@ -3,10 +3,10 @@ import { api } from "@/integrations/api/client";
 /**
  * Contrato dos relatórios MOSAP3Pay (vendas POS, notas de crédito e IVA/AGT).
  *
- * O back-end ainda não tem o módulo de vendas: estes endpoints estão
- * definidos aqui para a API os implementar. Todos os cálculos (agregação,
- * período de comparação, variações, análise automática) são do servidor;
- * o front só mostra e exporta.
+ * Implementado na API (Mosap3PayReportController, requer `reports.view`).
+ * Todos os cálculos (agregação, período de comparação, variações, análise
+ * automática) são do servidor; o front só mostra e exporta. Contam as vendas
+ * pendentes, parciais e pagas; os documentos fiscais pela data do documento.
  *
  *   GET /mosap3pay/reports/filters  → Mosap3PayReportFilterOptions
  *   GET /mosap3pay/reports?…        → Mosap3PayReport

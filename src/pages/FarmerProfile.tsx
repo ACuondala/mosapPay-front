@@ -1107,7 +1107,7 @@ const FarmerProfile = () => {
 
           {/* Cartão ID Tab */}
           <TabsContent value="cartao" className="mt-4 space-y-4">
-            <FarmerCardTab farmerCode={id} farmerInfo={farmerInfo} signedPhotos={farmerInfo?.photos} />
+            <FarmerCardTab farmerId={apiFarmer?.id} farmerCode={id} farmerInfo={farmerInfo} signedPhotos={farmerInfo?.photos} />
           </TabsContent>
         </Tabs>
       </motion.div>

@@ -211,7 +211,7 @@ const EscolasAuditoria = () => {
           <Card className="overflow-hidden">
             <div className="px-4 py-3 border-b flex items-center justify-between">
               <p className="text-sm text-muted-foreground">
-                Escolas com nome igual em municípios/províncias diferentes. Comparado com o cache <code>schools.total_farmers</code>.
+                ECAs cujo nome só difere em acentos, maiúsculas, pontuação ou espaços. "Real" são os agricultores inscritos; "Cache" é o valor guardado em <code>ecas.total_farmers</code>.
               </p>
               <Button variant="outline" size="sm" className="gap-2" disabled={exporting === "duplicates"} onClick={() => exportCsv("duplicates")}>
                 <Download className="h-4 w-4" />
@@ -288,7 +288,7 @@ const EscolasAuditoria = () => {
           <Card className="overflow-hidden">
             <div className="px-4 py-3 border-b flex items-center justify-between">
               <p className="text-sm text-muted-foreground">
-                Pares de ECAs com nomes muito parecidos (potenciais erros ortográficos ou variações).
+                Pares de ECAs da mesma província com nomes muito parecidos (potenciais erros ortográficos ou variações).
               </p>
               <Button variant="outline" size="sm" className="gap-2" disabled={exporting === "similar"} onClick={() => exportCsv("similar")}>
                 <Download className="h-4 w-4" />
@@ -359,7 +359,7 @@ const EscolasAuditoria = () => {
           <Card className="overflow-hidden">
             <div className="px-4 py-3 border-b flex items-center justify-between">
               <p className="text-sm text-muted-foreground">
-                Produtores cujo nome de escola existe mas a província/município não bate com nenhuma ECA registada com esse nome.
+                Produtores sem ECA (por município) ou inscritos numa ECA de outro município.
               </p>
               <Button variant="outline" size="sm" className="gap-2" disabled={exporting === "orphans"} onClick={() => exportCsv("orphans")}>
                 <Download className="h-4 w-4" />

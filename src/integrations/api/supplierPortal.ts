@@ -1,4 +1,4 @@
-import { api, type PaginatedResponse } from "./client";
+import { api, API_URL, getToken, type PaginatedResponse } from "./client";
 import type { ApiStockMovement, ManualMovementType } from "./stock";
 import type {
   ApiProductCategory, ApiSupplier, ApiSupplierPos, ApiSupplierProduct, ApiSupplierStore, PatecImportItem, PatecImportResult,
@@ -12,6 +12,30 @@ import type {
  */
 
 export type PortalRole = "fornecedor" | "vendedor";
+
+/** Turno de caixa com os totais calculados na API (vendas do turno). */
+export interface PortalShift {
+  id: string;
+  estado: "aberto" | "fechado";
+  vendedor: { id: string; nome: string | null };
+  pos: { id: string; codigo: string | null; nome: string | null } | null;
+  loja: string | null;
+  aberto_em: string | null;
+  fechado_em: string | null;
+  fundo_inicial: number;
+  valor_contado: number | null;
+  nota_abertura: string | null;
+  nota_fecho: string | null;
+  totais: { vendas: number; total_vendas: number; facturado: number; documentos: number; recebido: number };
+}
+
+export interface PortalShiftSummary {
+  abertos: number;
+  vendas: number;
+  total_vendas: number;
+  facturado: number;
+  recebido: number;
+}
 
 export interface PortalMe {
   supplier: ApiSupplier;
@@ -222,6 +246,29 @@ export const supplierPortalApi = {
   async me(): Promise<PortalMe> {
     const res = await api.get<DataEnvelope<ApiSupplier> & { meta: { role: PortalRole; can_manage: boolean; manage_message: string | null } }>(`${base}/me`);
     return { supplier: res.data, role: res.meta.role, canManage: res.meta.can_manage, manageMessage: res.meta.manage_message };
+  },
+
+  // ---- Perfil da empresa (só o dono altera; nome, NIF, shortcode e município são do backoffice) ----
+  async updateProfile(payload: { contact_name?: string | null; email?: string | null; phone?: string | null; address?: string | null }): Promise<ApiSupplier> {
+    return (await api.patch<DataEnvelope<ApiSupplier>>(`${base}/me`, payload)).data;
+  },
+  async uploadLogo(file: Blob, filename = "logo.jpg"): Promise<ApiSupplier> {
+    const form = new FormData();
+    form.append("file", file, filename);
+    return (await api.post<DataEnvelope<ApiSupplier>>(`${base}/me/logo`, form)).data;
+  },
+  async deleteLogo(): Promise<ApiSupplier> {
+    return (await api.delete<DataEnvelope<ApiSupplier>>(`${base}/me/logo`)).data;
+  },
+  /** Logótipo como blob (o pedido leva o token); null sem logótipo. */
+  async logoBlob(): Promise<Blob | null> {
+    const token = getToken();
+    const res = await fetch(`${API_URL}${base}/me/logo`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    return res.ok ? res.blob() : null;
+  },
+
+  shifts(params: { status?: "aberto" | "fechado"; page?: number; per_page?: number }): Promise<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }> {
+    return api.get<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }>(`${base}/turnos`, { ...params });
   },
 
   async stores(): Promise<ApiSupplierStore[]> {

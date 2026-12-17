@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { patecsApi } from "@/integrations/api/patecs";
 
 /**
- * Carrega de patec_items todos os nomes (normalizados) e devolve estruturas
+ * Carrega os itens activos de todos os PATEC (/patecs e /patecs/{id}/items)
+ * e devolve, pelos nomes normalizados, estruturas
  * para classificar produtos do catálogo / stock como "Em PATEC" vs "Fora de PATEC".
  *
  * Comparação: case-insensitive, sem acentos, sem espaços extra.
@@ -46,13 +47,19 @@ export function usePatecCatalogIndex(): PatecCatalogIndex {
         return;
       }
       try {
-        const data = await fetchAllApiPages<any>("/patec-item", {}, 20_000);
+        const patecs = await patecsApi.list();
+        const itemsByPatec = await Promise.all(
+          patecs.map(async (p) => ({ code: p.code, items: await patecsApi.items(p.id) })),
+        );
         if (cancelled) return;
         const map: Record<string, Set<string>> = {};
-        for (const row of data || []) {
-          const key = norm(row.name);
-          if (!key) continue;
-          (map[key] ||= new Set()).add(row.patec_code || "");
+        for (const { code, items } of itemsByPatec) {
+          for (const item of items) {
+            if (!item.is_active) continue;
+            const key = norm(item.name);
+            if (!key) continue;
+            (map[key] ||= new Set()).add(code || "");
+          }
         }
         const finalMap: Record<string, string[]> = {};
         for (const [k, v] of Object.entries(map)) {

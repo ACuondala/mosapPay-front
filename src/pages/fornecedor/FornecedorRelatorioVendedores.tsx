@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { useOutletContext } from "react-router-dom";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { vendasApi } from "@/features/vendas/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,70 +22,38 @@ const daysAgoISO = (n: number) => {
 const PAGE_SIZE = 20;
 
 const FornecedorRelatorioVendedores = () => {
-  const { supplier } = useOutletContext<{ supplier: { id: string } }>();
   const [from, setFrom] = useState(daysAgoISO(7));
   const [to, setTo] = useState(todayISO());
   const [sellerFilter, setSellerFilter] = useState("");
-  const [sales, setSales] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<Error | null>(null);
+  const [sellerSearch, setSellerSearch] = useState("");
   const [sellerPage, setSellerPage] = useState(1);
   const [dayPage, setDayPage] = useState(1);
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
-    const start = new Date(from + "T00:00:00").toISOString();
-    const end = new Date(to + "T23:59:59").toISOString();
-    const rows = await fetchAllApiPages<any>("/pos-sale", { supplier_id: supplier.id, created_at_gte: start, created_at_lte: end, order_by: "created_at", order_dir: "desc" }).catch((e) => { setError(e); return null; });
-    if (rows) setSales(rows);
-    setLoading(false);
+  // A pesquisa pelo nome do vendedor é feita na API (espera 300 ms entre teclas).
+  useEffect(() => {
+    const t = setTimeout(() => setSellerSearch(sellerFilter.trim()), 300);
+    return () => clearTimeout(t);
+  }, [sellerFilter]);
+
+  // Totais agregados na API (vendas pendentes, parciais e pagas; dias de Luanda).
+  const report = useQuery({
+    queryKey: ["supplier-sales-by-seller", from, to, sellerSearch],
+    queryFn: () => vendasApi.relatorioVendedores({ de: from, ate: to, vendedor: sellerSearch || undefined }),
+    enabled: !!from && !!to && from <= to,
+  });
+
+  useEffect(() => { setSellerPage(1); setDayPage(1); }, [report.data]);
+
+  const perSeller = report.data?.por_vendedor ?? [];
+  const rows = (report.data?.por_dia ?? []).map((r) => ({ seller: r.vendedor, day: r.dia, count: r.vendas, total: r.total }));
+  const totals = {
+    count: report.data?.totais.vendas ?? 0,
+    amount: report.data?.totais.total ?? 0,
+    sellers: report.data?.totais.vendedores ?? 0,
   };
-
-  useEffect(() => { load(); }, [supplier.id, from, to]);
-  useEffect(() => { setSellerPage(1); setDayPage(1); }, [sales, sellerFilter]);
-
-  // Aggregations: per seller per day
-  const { rows, totals, perSeller } = useMemo(() => {
-    const map = new Map<string, { seller: string; day: string; count: number; total: number }>();
-    const sellerMap = new Map<string, { seller: string; count: number; total: number }>();
-    let totalCount = 0;
-    let totalAmount = 0;
-    const sellerSet = new Set<string>();
-    const needle = sellerFilter.trim().toLowerCase();
-
-    for (const s of sales) {
-      const seller = s.seller_name || "Sem vendedor";
-      if (needle && !seller.toLowerCase().includes(needle)) continue;
-      const day = new Date(s.created_at).toISOString().slice(0, 10);
-      const key = `${seller}__${day}`;
-      const amt = Number(s.total) || 0;
-      const cur = map.get(key) || { seller, day, count: 0, total: 0 };
-      cur.count += 1;
-      cur.total += amt;
-      map.set(key, cur);
-
-      const sc = sellerMap.get(seller) || { seller, count: 0, total: 0 };
-      sc.count += 1;
-      sc.total += amt;
-      sellerMap.set(seller, sc);
-
-      totalCount += 1;
-      totalAmount += amt;
-      sellerSet.add(seller);
-    }
-
-    const rows = Array.from(map.values()).sort((a, b) =>
-      b.day.localeCompare(a.day) || a.seller.localeCompare(b.seller)
-    );
-    const perSeller = Array.from(sellerMap.values()).sort((a, b) => b.total - a.total);
-
-    return {
-      rows,
-      perSeller,
-      totals: { count: totalCount, amount: totalAmount, sellers: sellerSet.size },
-    };
-  }, [sales, sellerFilter]);
+  const loading = report.isLoading;
+  const error = report.error;
+  const load = () => report.refetch();
 
   const sellerTotalPages = Math.max(1, Math.ceil(perSeller.length / PAGE_SIZE));
   const pagedPerSeller = perSeller.slice((sellerPage - 1) * PAGE_SIZE, sellerPage * PAGE_SIZE);
@@ -195,9 +163,9 @@ const FornecedorRelatorioVendedores = () => {
                     </TableHeader>
                     <TableBody>
                       {pagedPerSeller.map((r) => (
-                        <TableRow key={r.seller}>
-                          <TableCell className="font-medium">{r.seller}</TableCell>
-                          <TableCell className="text-right">{r.count}</TableCell>
+                        <TableRow key={r.vendedor_id ?? "sem-vendedor"}>
+                          <TableCell className="font-medium">{r.vendedor}</TableCell>
+                          <TableCell className="text-right">{r.vendas}</TableCell>
                           <TableCell className="text-right font-medium">{fmt(r.total)}</TableCell>
                         </TableRow>
                       ))}
@@ -237,7 +205,7 @@ const FornecedorRelatorioVendedores = () => {
                       {pagedRows.map((r) => (
                         <TableRow key={`${r.day}-${r.seller}`}>
                           <TableCell className="text-sm text-muted-foreground">
-                            {new Date(r.day).toLocaleDateString("pt-AO")}
+                            {new Date(`${r.day}T00:00:00`).toLocaleDateString("pt-AO")}
                           </TableCell>
                           <TableCell>{r.seller}</TableCell>
                           <TableCell className="text-right">{r.count}</TableCell>

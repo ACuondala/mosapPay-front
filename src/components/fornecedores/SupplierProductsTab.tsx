@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle, ArrowDownToLine, BadgeDollarSign, Download, Edit2, History, Loader2, MoreHorizontal, Package, Plus,
-  Search, Trash2,
+  Search, Trash2, Gauge,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -47,13 +47,13 @@ const NO_CATEGORIES: ApiProductCategory[] = [];
 
 const empty = {
   product_category_id: "", patec_id: "", name: "", description: "", unit: "un", price: "", iva_rate: "14",
-  tax_exemption_code: "", min_stock: "0", max_per_farmer_per_season: "", status: "disponivel" as ProductStatus,
+  tax_exemption_code: "", min_stock: "0", status: "disponivel" as ProductStatus,
 };
 
 
 /**
  * catalog: o que o produto é (nome, categoria, PATEC, unidade, limite por
- * época), com editar e eliminar. stock: quantidade, mínimo, preço e estado,
+ * época — este só o backoffice define), com editar e eliminar. stock: quantidade, mínimo, preço e estado,
  * com entradas, saídas e mudança de preço. Sem view (backoffice): tudo
  * numa só tabela, só de leitura.
  */
@@ -78,13 +78,15 @@ export default function SupplierProductsTab({ source, view }: { source: CatalogS
   const [pricing, setPricing] = useState<ApiSupplierProduct | null>(null);
   const [history, setHistory] = useState<ApiSupplierProduct | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [limiting, setLimiting] = useState<ApiSupplierProduct | null>(null);
+  const setLimit = source.setLimit;
 
   const noPrice = summary?.no_price ?? 0;
   const lowProducts = summary?.low_products ?? [];
   const lowStock = summary?.low_stock ?? 0;
   const showCatalogTools = view !== "stock";
   const showStockAlerts = view !== "catalog";
-  const hasActions = !!writer || !!source.movements;
+  const hasActions = !!writer || !!source.movements || !!setLimit;
 
   const remove = useMutation({
     mutationFn: (p: ApiSupplierProduct) => writer!.removeProduct(p.id),
@@ -178,8 +180,13 @@ export default function SupplierProductsTab({ source, view }: { source: CatalogS
                   <TableCell className="text-sm">{p.unit}</TableCell>
                   <TableCell className="text-right text-sm tabular-nums">
                     {p.max_per_farmer_per_season !== null
-                      ? <span title="Quantidade máxima por produtor e época">{formatQty(p.max_per_farmer_per_season)} {p.unit}/produtor</span>
+                      ? <span title="Quantidade máxima por produtor e época (definida pelo backoffice)">{formatQty(p.max_per_farmer_per_season)} {p.unit}/produtor</span>
                       : <span className="text-muted-foreground">Sem limite</span>}
+                    {setLimit && (
+                      <Button variant="ghost" size="icon" className="ml-1 h-7 w-7" aria-label={`Limite por época de ${p.name}`} title="Definir limite por época" onClick={() => setLimiting(p)}>
+                        <Gauge className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </TableCell>
                   {writer && (
                     <TableCell className="text-right">
@@ -291,7 +298,7 @@ export default function SupplierProductsTab({ source, view }: { source: CatalogS
                         <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal" title={p.patec?.name}>{p.patec?.code ?? p.patec_number}</Badge>
                       )}
                       {p.max_per_farmer_per_season !== null && (
-                        <span title="Limite por produtor/época">máx. {formatQty(p.max_per_farmer_per_season)}/produtor/época</span>
+                        <span title="Limite por produtor/época (definido pelo backoffice)">máx. {formatQty(p.max_per_farmer_per_season)}/produtor/época</span>
                       )}
                     </div>
                   </TableCell>
@@ -321,9 +328,18 @@ export default function SupplierProductsTab({ source, view }: { source: CatalogS
                           </DropdownMenuContent>
                         </DropdownMenu>
                       ) : (
-                        <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Histórico de ${p.name}`} title="Histórico" onClick={() => setHistory(p)}>
-                          <History className="h-4 w-4" />
-                        </Button>
+                        <div className="flex justify-end gap-1">
+                          {setLimit && (
+                            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Limite por época de ${p.name}`} title="Definir limite por época" onClick={() => setLimiting(p)}>
+                              <Gauge className="h-4 w-4" />
+                            </Button>
+                          )}
+                          {source.movements && (
+                            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Histórico de ${p.name}`} title="Histórico" onClick={() => setHistory(p)}>
+                              <History className="h-4 w-4" />
+                            </Button>
+                          )}
+                        </div>
                       )}
                     </TableCell>
                   )}
@@ -338,6 +354,9 @@ export default function SupplierProductsTab({ source, view }: { source: CatalogS
         </div>
       )}
 
+      {setLimit && (
+        <SeasonLimitDialog product={limiting} sourceKey={source.key} save={setLimit} onClose={() => setLimiting(null)} />
+      )}
       {source.movements && (
         <StockHistoryDialog product={history} queryKey={source.key} fetchPage={source.movements} onClose={() => setHistory(null)} />
       )}
@@ -405,7 +424,6 @@ function ProductDialog({ writer, sourceKey, product, mode = "full", onClose }: {
       iva_rate: String(product.iva_rate),
       tax_exemption_code: product.tax_exemption_code ?? "",
       min_stock: String(product.min_stock),
-      max_per_farmer_per_season: product.max_per_farmer_per_season === null ? "" : String(product.max_per_farmer_per_season),
       status: product.status,
     } : { ...empty, product_category_id: categories[0]?.id ?? "" });
   }, [open, product, categories]);
@@ -431,7 +449,6 @@ function ProductDialog({ writer, sourceKey, product, mode = "full", onClose }: {
         name: form.name,
         description: orNull(form.description),
         unit: form.unit,
-        max_per_farmer_per_season: form.max_per_farmer_per_season.trim() ? toNumber(form.max_per_farmer_per_season) : null,
       };
       return writer.saveProduct(catalogOnly ? catalogFields : {
         ...catalogFields,
@@ -455,10 +472,8 @@ function ProductDialog({ writer, sourceKey, product, mode = "full", onClose }: {
   });
 
   const priceInvalid = form.price !== "" && Number.isNaN(toNumber(form.price));
-  const limit = form.max_per_farmer_per_season.trim();
-  const limitInvalid = limit !== "" && !(toNumber(limit) > 0);
   const pricingOk = catalogOnly || (form.price !== "" && !priceInvalid && (!exempt || !!form.tax_exemption_code));
-  const canSave = !!form.name.trim() && !!form.product_category_id && !!form.patec_id && pricingOk && !limitInvalid && !save.isPending;
+  const canSave = !!form.name.trim() && !!form.product_category_id && !!form.patec_id && pricingOk && !save.isPending;
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && !save.isPending && onClose()}>
@@ -517,12 +532,12 @@ function ProductDialog({ writer, sourceKey, product, mode = "full", onClose }: {
             <Input value={form.min_stock} onChange={(e) => set("min_stock", e.target.value)} inputMode="decimal" />
           </Field>
           )}
-          <Field
-            label="Limite por produtor/época"
-            error={errors.max_per_farmer_per_season ?? (limitInvalid ? "Tem de ser maior que 0" : undefined)}
-            hint={`Quantidade máxima (${form.unit || "unidade"}) que cada produtor compra por época. Vazio = sem limite.`}
-          >
-            <Input value={form.max_per_farmer_per_season} onChange={(e) => set("max_per_farmer_per_season", e.target.value)} inputMode="decimal" placeholder="Sem limite" />
+          <Field label="Limite por produtor/época" hint="Definido pelo backoffice do MOSAP3.">
+            <Input
+              value={product?.max_per_farmer_per_season != null ? `${formatQty(product.max_per_farmer_per_season)} ${product.unit}` : "Sem limite"}
+              disabled
+              readOnly
+            />
           </Field>
           {!catalogOnly && (
           <Field label="Estado" error={errors.status}>
@@ -764,6 +779,63 @@ function PatecImportDialog({ writer, sourceKey, open, onOpenChange }: {
           <Button onClick={() => importMutation.mutate()} disabled={!patecId || selected.size === 0 || importMutation.isPending}>
             {importMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Importar ({selected.size})
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Backoffice: limite por produtor/época de um produto (vazio = sem limite). */
+function SeasonLimitDialog({ product, sourceKey, save, onClose }: {
+  product: ApiSupplierProduct | null;
+  sourceKey: readonly unknown[];
+  save: (productId: string, limit: number | null) => Promise<ApiSupplierProduct>;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<string | undefined>();
+
+  useEffect(() => {
+    if (!product) return;
+    setError(undefined);
+    setValue(product.max_per_farmer_per_season === null ? "" : String(product.max_per_farmer_per_season));
+  }, [product]);
+
+  const trimmed = value.trim();
+  const invalid = trimmed !== "" && !(toNumber(trimmed) > 0);
+
+  const mutation = useMutation({
+    mutationFn: () => save(product!.id, trimmed ? toNumber(trimmed) : null),
+    onSuccess: () => {
+      toast.success("Limite por época actualizado");
+      qc.invalidateQueries({ queryKey: sourceKey });
+      onClose();
+    },
+    onError: (err) => {
+      const fields = getFieldErrors(err);
+      setError(fields.max_per_farmer_per_season);
+      if (!fields.max_per_farmer_per_season) toast.error(getErrorMessage(err));
+    },
+  });
+
+  return (
+    <Dialog open={!!product} onOpenChange={(o) => !o && !mutation.isPending && onClose()}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>Limite por produtor/época</DialogTitle>
+          <DialogDescription>{product?.name} — quantidade máxima que cada produtor compra na época activa.</DialogDescription>
+        </DialogHeader>
+        <form id="season-limit-form" onSubmit={(e) => { e.preventDefault(); if (!invalid && !mutation.isPending) mutation.mutate(); }}>
+          <Field label={`Quantidade (${product?.unit ?? "unidade"})`} error={error ?? (invalid ? "Tem de ser maior que 0" : undefined)} hint="Vazio = sem limite.">
+            <Input value={value} onChange={(e) => { setValue(e.target.value); setError(undefined); }} inputMode="decimal" placeholder="Sem limite" autoFocus />
+          </Field>
+        </form>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={mutation.isPending}>Cancelar</Button>
+          <Button type="submit" form="season-limit-form" disabled={invalid || mutation.isPending}>
+            {mutation.isPending && <Loader2 className="mr-1 h-4 w-4 animate-spin" />}Guardar
           </Button>
         </DialogFooter>
       </DialogContent>

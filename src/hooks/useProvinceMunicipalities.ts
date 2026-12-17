@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import { fetchAllApiPages } from "@/integrations/api/client";
+import { lookupsApi } from "@/integrations/api/lookups";
+import { farmersApi } from "@/integrations/api/farmers";
 
 export interface ProvinceOption {
   id: string;
@@ -13,6 +14,7 @@ export interface MunicipalityOption {
   province_id: string;
 }
 
+/** Províncias (GET /provinces) e os municípios da província escolhida (GET /municipalities). */
 export function useProvinceMunicipalities(selectedProvinceId?: string) {
   const [provinces, setProvinces] = useState<ProvinceOption[]>([]);
   const [municipalities, setMunicipalities] = useState<MunicipalityOption[]>([]);
@@ -20,12 +22,17 @@ export function useProvinceMunicipalities(selectedProvinceId?: string) {
 
   useEffect(() => {
     let cancelled = false;
-    fetchAllApiPages<ProvinceOption>("/province", { order_by: "name" }).then((data) => {
-      if (!cancelled) {
-        setProvinces(data);
-        setLoading(false);
-      }
-    });
+    lookupsApi.provinces()
+      .then((data) => {
+        if (cancelled) return;
+        setProvinces(
+          data
+            .map((p) => ({ id: p.id, name: p.name, slug: (p as { slug?: string | null }).slug ?? "" }))
+            .sort((a, b) => a.name.localeCompare(b.name, "pt")),
+        );
+      })
+      .catch(() => { if (!cancelled) setProvinces([]); })
+      .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, []);
 
@@ -35,9 +42,16 @@ export function useProvinceMunicipalities(selectedProvinceId?: string) {
       return;
     }
     let cancelled = false;
-    fetchAllApiPages<MunicipalityOption>("/municipality", { province_id: selectedProvinceId, order_by: "name" }).then((data) => {
-      if (!cancelled) setMunicipalities(data);
-    });
+    farmersApi.municipalities(selectedProvinceId)
+      .then((data) => {
+        if (cancelled) return;
+        setMunicipalities(
+          data
+            .map((m) => ({ id: m.id, name: m.name, province_id: m.province_id }))
+            .sort((a, b) => a.name.localeCompare(b.name, "pt")),
+        );
+      })
+      .catch(() => { if (!cancelled) setMunicipalities([]); });
     return () => { cancelled = true; };
   }, [selectedProvinceId]);
 

@@ -1,5 +1,4 @@
 import { useState, useEffect } from "react";
-import { api } from "@/integrations/api/client";
 import { farmersApi } from "@/integrations/api/farmers";
 
 /** Endereços da nova API: /api/v1/farmers/{id}/media/{slot}, lidos com o token. */
@@ -29,17 +28,9 @@ export function useFarmerMediaUrl(storedValue: string | null): string | null {
       };
     }
 
-    // Formato antigo: caminho no storage, trocado por um URL assinado.
-    let path = storedValue;
-    const marker = "/object/public/farmer-media/";
-    const idx = storedValue.indexOf(marker);
-    if (idx !== -1) path = storedValue.substring(idx + marker.length);
-
-    api.get<{ signedUrl: string | null }>("/media/signed-url", { path })
-      .then(({ signedUrl }) => { if (!cancelled && signedUrl) setUrl(signedUrl); })
-      .catch(() => {});
-
-    return () => { cancelled = true; };
+    // Só os endereços da API têm ficheiro (FarmerResource.photos/biometrics):
+    // qualquer outro valor (ex.: caminho antigo do Supabase) fica sem imagem.
+    setUrl(null);
   }, [storedValue]);
 
   return url;

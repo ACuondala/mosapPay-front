@@ -148,7 +148,7 @@ describe("SupplierProductsTab", () => {
     await user.click(within(dialog).getByRole("button", { name: "Guardar" }));
     await waitFor(() => expect(w.saveProduct).toHaveBeenCalledWith(expect.objectContaining({ patec_id: "pt1", product_category_id: "c1" }), "p1"));
   });
-  it("separador Catálogo: nome, categoria, PATEC, unidade e limite; editar só envia o catálogo", async () => {
+  it("separador Catálogo: nome, categoria, PATEC, unidade e limite (só leitura); editar só envia o catálogo", async () => {
     const user = userEvent.setup();
     const w = writer({
       categories: vi.fn().mockResolvedValue([{ id: "c1", code: "FER", name: "Fertilizantes" }]),
@@ -166,16 +166,44 @@ describe("SupplierProductsTab", () => {
 
     await user.click(screen.getByRole("button", { name: "Editar Ureia 46%" }));
     const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByText("P01 — Milho")).toBeTruthy();
+    expect((await within(dialog).findAllByText("P01 — Milho")).length).toBeGreaterThan(0);
     expect(within(dialog).queryByText(/Preço/)).toBeNull();
+    expect(within(dialog).getByDisplayValue("50 kg")).toBeDisabled();
+    expect(within(dialog).getByText("Definido pelo backoffice do MOSAP3.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Limite por época de Ureia 46%" })).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: "Guardar" }));
 
     await waitFor(() => expect(w.saveProduct).toHaveBeenCalledTimes(1));
     const [payload, id] = (w.saveProduct as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(id).toBe("p1");
     expect(payload).toEqual({
-      product_category_id: "c1", patec_id: "pt1", name: "Ureia 46%", description: null, unit: "kg", max_per_farmer_per_season: 50,
+      product_category_id: "c1", patec_id: "pt1", name: "Ureia 46%", description: null, unit: "kg",
     });
+  });
+
+  it("backoffice: define o limite por produtor/época (vazio = sem limite)", async () => {
+    const user = userEvent.setup();
+    const setLimit = vi.fn().mockResolvedValue({ ...ureia, max_per_farmer_per_season: 25 });
+    renderTab(base({ items: [{ ...ureia, max_per_farmer_per_season: 50 }], setLimit }), "catalog");
+
+    await user.click(await screen.findByRole("button", { name: "Limite por época de Ureia 46%" }));
+    const dialog = await screen.findByRole("dialog");
+    const input = within(dialog).getByDisplayValue("50");
+    await user.clear(input);
+    await user.type(input, "0");
+    expect(within(dialog).getByText("Tem de ser maior que 0")).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Guardar" })).toBeDisabled();
+
+    await user.clear(input);
+    await user.type(input, "25");
+    await user.click(within(dialog).getByRole("button", { name: "Guardar" }));
+    await waitFor(() => expect(setLimit).toHaveBeenCalledWith("p1", 25));
+
+    await user.click(await screen.findByRole("button", { name: "Limite por época de Ureia 46%" }));
+    const again = await screen.findByRole("dialog");
+    await user.clear(within(again).getByDisplayValue("50"));
+    await user.click(within(again).getByRole("button", { name: "Guardar" }));
+    await waitFor(() => expect(setLimit).toHaveBeenLastCalledWith("p1", null));
   });
 
   it("separador Stock & Preço: alerta, um só movimentar (o tipo escolhe-se no modal) e mudança de preço", async () => {

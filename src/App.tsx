@@ -9,7 +9,7 @@ import EscolaDetalhe from "@/pages/EscolaDetalhe";
 import ProvinciaEscolas from "@/pages/ProvinciaEscolas";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
 import AppLayout from "@/components/AppLayout";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import RoleGuard from "@/components/RoleGuard";
@@ -102,6 +102,12 @@ const DataRefreshBridge = () => {
   return null;
 };
 
+/** Ligações antigas /agricultor/:id (singular) → /agricultores/:id. */
+const RedirectAgricultor = () => {
+  const { id } = useParams();
+  return <Navigate to={`/agricultores/${encodeURIComponent(id ?? "")}`} replace />;
+};
+
 const App = () => (
   <QueryClientProvider client={queryClient}>
     <AuthProvider>
@@ -122,10 +128,11 @@ const App = () => (
               <Route path="/notificacoes" element={<Notificacoes />} />
               <Route path="/agricultores" element={<Agricultores />} />
               <Route path="/agricultores/:id" element={<FarmerProfile />} />
+              <Route path="/agricultor/:id" element={<RedirectAgricultor />} />
               <Route path="/cartoes-id" element={<CartoesId />} />
               <Route path="/cartoes-id/lote" element={<CartaoIdLote />} />
               <Route path="/escolas" element={<EscolasCampo />} />
-              <Route path="/escolas/auditoria" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]}><EscolasAuditoria /></RoleGuard>} />
+              <Route path="/escolas/auditoria" element={<RoleGuard allowedRoles={["admin", "gestor_incentivos"]} permission="ecas.manage"><EscolasAuditoria /></RoleGuard>} />
               <Route path="/escolas/provincia/:slug" element={<ProvinciaEscolas />} />
               <Route path="/escolas/:id" element={<EscolaDetalhe />} />
               <Route path="/escolas/:id/ficha" element={<FichaEscola />} />

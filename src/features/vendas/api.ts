@@ -26,6 +26,8 @@ export interface PagamentoDto {
   /** Estado do estorno, se a venda expirou ou foi cancelada depois de paga. */
   estorno?: string | null;
   criado_em: string | null;
+  /** Até quando o servidor espera pela Unitel; depois o pedido expira e pode pedir-se o PIN de novo. */
+  expira_em?: string | null;
   concluido_em: string | null;
 }
 

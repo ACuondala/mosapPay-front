@@ -1,4 +1,4 @@
-import { AlertTriangle, CalendarClock, CheckCircle2, Loader2, Smartphone, XCircle } from "lucide-react";
+import { AlertTriangle, CalendarClock, CheckCircle2, Loader2, RefreshCw, Smartphone, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { formatKz } from "@/lib/numberFormat";
@@ -12,6 +12,9 @@ interface Props {
   onPagar: () => void;
   /** Cancela a venda em aberto (as parcelas pagas são estornadas). */
   onCancelar?: () => void;
+  /** Consulta já o estado do pedido de PIN em curso (o servidor pergunta à Unitel). */
+  onVerificar?: () => void;
+  aVerificar?: boolean;
   aProcessar?: boolean;
   className?: string;
 }
@@ -34,7 +37,7 @@ function diasAte(iso: string | null): number | null {
  * restam hoje e histórico. As regras (valor por transacção, transacções e
  * valor por dia, prazo) vêm do servidor; aqui só se mostram.
  */
-export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, className }: Props) {
+export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerificar, aProcessar, className }: Props) {
   const { plano } = venda;
   const limites = plano.limites_hoje;
   const percentagem = venda.total > 0 ? Math.round((venda.pago / venda.total) * 100) : 0;
@@ -43,6 +46,11 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
   const aberta = venda.estado === "pendente" || venda.estado === "parcial";
   const valorRestanteHoje = limites.valor_restante_hoje;
   const podePagarHoje = plano.aceita_pagamentos && !plano.pedido_em_curso;
+  const pedido = plano.pedido_em_curso;
+  const pedidoSemResposta = !!pedido?.expira_em && new Date(pedido.expira_em).getTime() <= Date.now();
+  const horaLimite = pedido?.expira_em
+    ? new Date(pedido.expira_em).toLocaleTimeString("pt-AO", { hour: "2-digit", minute: "2-digit" })
+    : null;
 
   return (
     <section className={cn("space-y-4", className)} aria-label="Plano de pagamento">
@@ -106,11 +114,28 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, aProcessar, classNa
             )}
           </div>
 
-          {plano.pedido_em_curso ? (
-            <p className="flex items-center gap-2 text-sm">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              PIN de {formatKz(plano.pedido_em_curso.valor)} pedido ao produtor. A aguardar resposta…
-            </p>
+          {pedido ? (
+            <div className="space-y-2">
+              <p className="flex items-center gap-2 text-sm">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {pedido.estado === "pendente"
+                  ? `Pedido de PIN de ${formatKz(pedido.valor)} enviado à Unitel Money. A aguardar confirmação…`
+                  : `PIN de ${formatKz(pedido.valor)} pedido ao produtor. A aguardar resposta…`}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {pedidoSemResposta
+                  ? "A Unitel ainda não respondeu. A confirmar o estado do pedido…"
+                  : horaLimite
+                    ? `Se não houver resposta até às ${horaLimite}, o pedido é anulado e pode pedir o PIN de novo ou cancelar a venda.`
+                    : "O estado é verificado automaticamente."}
+              </p>
+              {onVerificar && (
+                <Button variant="outline" size="sm" className="w-full" onClick={onVerificar} disabled={aVerificar}>
+                  {aVerificar ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                  Verificar agora
+                </Button>
+              )}
+            </div>
           ) : podePagarHoje ? (
             <Button className="w-full" onClick={onPagar} disabled={aProcessar}>
               {aProcessar ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Smartphone className="mr-2 h-4 w-4" />}

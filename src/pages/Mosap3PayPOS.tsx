@@ -343,6 +343,10 @@ const Mosap3PayPOS = ({
   const [walletStatus, setWalletStatus] = useState<
     "idle" | "connecting" | "awaiting_pin" | "paid" | "failed" | "timeout"
   >("idle");
+  const walletStatusRef = useRef(walletStatus);
+  useEffect(() => {
+    walletStatusRef.current = walletStatus;
+  }, [walletStatus]);
   const [walletConversationId, setWalletConversationId] = useState<
     string | null
   >(null);
@@ -1532,10 +1536,16 @@ const Mosap3PayPOS = ({
       }
 
       setWalletConversationId(r.pagamento.referencia);
-      setWalletStatus("awaiting_pin");
-      toast.info(
-        `PIN de ${r.pagamento.valor.toLocaleString("pt-AO")} Kz pedido para ${maskPhone(farmer.phone)}…`,
-      );
+      if (r.pagamento.estado === "pendente") {
+        // Em fila para a Unitel: a contagem do PIN só começa quando o pedido for aceite.
+        setWalletStatus("connecting");
+        toast.info("Pedido de PIN em fila para a Unitel Money…");
+      } else {
+        setWalletStatus("awaiting_pin");
+        toast.info(
+          `PIN de ${r.pagamento.valor.toLocaleString("pt-AO")} Kz pedido para ${maskPhone(farmer.phone)}…`,
+        );
+      }
       pollWalletStatus(r.pagamento.referencia, venda.id);
     } catch (e) {
       const msg =
@@ -1579,6 +1589,16 @@ const Mosap3PayPOS = ({
         const r = await vendasApi.estadoPagamento(vendaId, referencia);
         if (walletAbortRef.current.aborted) return;
         setVendaActual(r.venda);
+
+        // A fila enviou o pedido e a Unitel aceitou: começa a contagem do PIN.
+        if (r.pagamento.estado === "em_curso") {
+          if (walletStatusRef.current === "connecting") {
+            walletStatusRef.current = "awaiting_pin";
+            setWalletSecondsLeft(walletTimeoutSeconds);
+            setWalletStatus("awaiting_pin");
+            toast.info(`PIN de ${r.pagamento.valor.toLocaleString("pt-AO")} Kz enviado ao telemóvel do produtor.`);
+          }
+        }
 
         if (r.pagamento.estado === "pago") {
           walletAbortRef.current.aborted = true;
@@ -1646,6 +1666,48 @@ const Mosap3PayPOS = ({
       setPlanoBusy(false);
     }
   };
+
+  /** Pedido de PIN em curso no plano: o servidor consulta a Unitel (ou expira o pedido). */
+  const [planoVerificando, setPlanoVerificando] = useState(false);
+  const verificarPedidoEmCurso = useCallback(
+    async (silencioso = false) => {
+      const v = vendaActual;
+      const pedido = v?.plano.pedido_em_curso;
+      if (!v || !pedido) return;
+      if (!silencioso) setPlanoVerificando(true);
+      try {
+        const r = await vendasApi.estadoPagamento(v.id, pedido.referencia);
+        setVendaActual(r.venda);
+        if (r.pagamento.estado === "pago") {
+          toast.success(`Parcela ${r.pagamento.numero_parcela} paga.`);
+          if (r.venda.estado === "pago") {
+            setPlanoOpen(false);
+            await mostrarFacturaDaVenda(r.venda);
+          }
+        } else if (r.pagamento.estado === "falhado" || r.pagamento.estado === "expirado") {
+          toast.error(
+            `Pedido de PIN não concluído: ${r.pagamento.mensagem || "sem resposta da Unitel Money"}. Pode pedir de novo ou cancelar a venda.`,
+          );
+        } else if (!silencioso) {
+          toast.info("A Unitel ainda não respondeu a este pedido.");
+        }
+      } catch (e) {
+        if (!silencioso) toast.error(getErrorMessage(e));
+      } finally {
+        if (!silencioso) setPlanoVerificando(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [vendaActual],
+  );
+
+  // Com o plano aberto e um pedido por resolver, consulta a cada 5 s (o diálogo do PIN pode já ter fechado).
+  const pedidoEmCursoRef = vendaActual?.plano.pedido_em_curso?.referencia ?? null;
+  useEffect(() => {
+    if (!planoOpen || !pedidoEmCursoRef || walletDialogOpen) return;
+    const t = setInterval(() => verificarPedidoEmCurso(true), 5000);
+    return () => clearInterval(t);
+  }, [planoOpen, pedidoEmCursoRef, walletDialogOpen, verificarPedidoEmCurso]);
 
   const cancelarVendaAberta = async () => {
     setPlanoBusy(true);
@@ -2021,14 +2083,6 @@ const Mosap3PayPOS = ({
                     {farmerBalance <= 0 && (
                       <p className="text-[9px] text-[hsl(0,70%,65%)] font-medium leading-none mt-0.5">
                         ⚠ Saldo insuficiente
-                      </p>
-                    )}
-                    {dailyLimit && (
-                      <p
-                        className={`text-[9px] font-medium leading-none mt-0.5 ${dailyLimit.left <= 0 ? "text-[hsl(0,70%,65%)]" : "text-[hsl(220,10%,60%)]"}`}
-                        title="Plafond diário de compras definido pelo backoffice"
-                      >
-                        Plafond hoje: {dailyLimit.left.toLocaleString("pt-AO")} / {dailyLimit.max.toLocaleString("pt-AO")} Kz
                       </p>
                     )}
                   </div>
@@ -2653,6 +2707,8 @@ const Mosap3PayPOS = ({
                 venda={vendaActual}
                 onPagar={pagarProximaParcela}
                 onCancelar={cancelarVendaAberta}
+                onVerificar={() => verificarPedidoEmCurso(false)}
+                aVerificar={planoVerificando}
                 aProcessar={planoBusy}
               />
             )}
@@ -3913,6 +3969,8 @@ const Mosap3PayPOS = ({
                 venda={vendaActual}
                 onPagar={pagarProximaParcela}
                 onCancelar={cancelarVendaAberta}
+                onVerificar={() => verificarPedidoEmCurso(false)}
+                aVerificar={planoVerificando}
                 aProcessar={planoBusy}
               />
             )}

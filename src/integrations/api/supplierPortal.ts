@@ -164,6 +164,10 @@ export interface PortalPosShift {
   opening_amount: number;
   opened_at: string;
   closed_at: string | null;
+  /** Fim da escala do vendedor (null = sem escala). */
+  schedule_end?: string | null;
+  /** A partir desta hora o turno fecha-se sozinho se não houver vendas. */
+  auto_close_at?: string | null;
 }
 
 export interface PortalPosTerminal {
@@ -269,6 +273,11 @@ export const supplierPortalApi = {
 
   shifts(params: { status?: "aberto" | "fechado"; page?: number; per_page?: number }): Promise<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }> {
     return api.get<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }>(`${base}/turnos`, { ...params });
+  },
+
+  /** Fecha um turno que o vendedor esqueceu aberto (só a conta do fornecedor). */
+  async closeSellerShift(id: string, nota?: string | null): Promise<{ id: string; estado: string; fechado_em: string | null }> {
+    return (await api.post<DataEnvelope<{ id: string; estado: string; fechado_em: string | null }>>(`${base}/turnos/${id}/fechar`, { nota: nota || null })).data;
   },
 
   async stores(): Promise<ApiSupplierStore[]> {

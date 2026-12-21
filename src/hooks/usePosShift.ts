@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { useAuth } from "@/hooks/useAuth";
 import { getErrorMessage } from "@/integrations/api/client";
 import {
@@ -30,6 +31,8 @@ export function usePosShift() {
 
   // Evita fechar o turno duas vezes com cliques repetidos em "Fechar turno".
   const closingRef = useRef(false);
+  // Último aviso de fecho mostrado (um por prazo).
+  const warnedRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     setLoadingOptions(true);
@@ -51,6 +54,47 @@ export function usePosShift() {
   useEffect(() => {
     if (user) void load();
   }, [user, load]);
+
+  // A API fecha o turno sozinha quando a escala termina e não há vendas
+  // (ver ShiftAutoCloseService). Confirma o estado a cada minuto: se o turno
+  // já não estiver aberto, termina a sessão como no fecho manual.
+  const shiftId = shift?.shift_id;
+  useEffect(() => {
+    if (!shiftId) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const state = await fetchPosSession();
+        const current = state.shift;
+        if (current?.shift_id === shiftId) {
+          // Só actualiza se o prazo mudou (evita re-render do kiosk a cada minuto).
+          setShift((prev) =>
+            prev?.auto_close_at === current.auto_close_at &&
+            prev?.schedule_end === current.schedule_end
+              ? prev
+              : current,
+          );
+          const closesAt = current.auto_close_at ? new Date(current.auto_close_at) : null;
+          if (closesAt && Date.now() < closesAt.getTime() && warnedRef.current !== current.auto_close_at) {
+            const end = current.schedule_end ? new Date(current.schedule_end) : null;
+            if (end && Date.now() >= end.getTime()) {
+              warnedRef.current = current.auto_close_at;
+              const hora = closesAt.toLocaleTimeString("pt-PT", { hour: "2-digit", minute: "2-digit" });
+              toast.warning(`A sua escala terminou. Sem vendas, o turno fecha às ${hora}.`);
+            }
+          }
+          return;
+        }
+        if (closingRef.current) return;
+        closingRef.current = true;
+        setShift(null);
+        toast.info("O turno foi fechado: a sua escala terminou.");
+        clearSession("/auth?profile=fornecedor");
+      } catch {
+        // Sem rede: tenta outra vez no minuto seguinte.
+      }
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [shiftId, clearSession]);
 
   const open = useCallback(
     async (posId: string) => {

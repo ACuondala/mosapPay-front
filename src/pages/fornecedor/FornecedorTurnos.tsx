@@ -1,14 +1,27 @@
 import { useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ErrorState } from "@/components/ui/error-state";
-import { Clock, Loader2, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { Clock, Loader2, ChevronLeft, ChevronRight, RefreshCw, LogOut } from "lucide-react";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { getErrorMessage } from "@/integrations/api/client";
 import { format } from "date-fns";
-import { supplierPortalApi } from "@/integrations/api/supplierPortal";
+import { supplierPortalApi, type PortalShift } from "@/integrations/api/supplierPortal";
 import PageHeader from "@/components/PageHeader";
 
 const PAGE_SIZE = 20;
@@ -38,6 +51,20 @@ const FornecedorTurnos = () => {
       page,
       per_page: PAGE_SIZE,
     }),
+  });
+
+  const queryClient = useQueryClient();
+  const [toClose, setToClose] = useState<PortalShift | null>(null);
+  const [nota, setNota] = useState("");
+  const closeShift = useMutation({
+    mutationFn: (s: PortalShift) => supplierPortalApi.closeSellerShift(s.id, nota.trim() || null),
+    onSuccess: () => {
+      toast.success("Turno fechado.");
+      setToClose(null);
+      setNota("");
+      void queryClient.invalidateQueries({ queryKey: ["supplier-portal", "turnos"] });
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const list = query.data?.data ?? [];
@@ -106,6 +133,7 @@ const FornecedorTurnos = () => {
                   <TableHead className="text-right">Vendas</TableHead>
                   <TableHead className="text-right">Facturado</TableHead>
                   <TableHead className="text-right">Recebido</TableHead>
+                  <TableHead className="w-px" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -132,6 +160,13 @@ const FornecedorTurnos = () => {
                       <div className="text-xs text-muted-foreground">{s.totais.documentos} doc.</div>
                     </TableCell>
                     <TableCell className="text-right font-mono tabular-nums">{fmtKz(s.totais.recebido)}</TableCell>
+                    <TableCell>
+                      {s.estado === "aberto" && (
+                        <Button variant="outline" size="sm" onClick={() => setToClose(s)}>
+                          <LogOut className="h-3.5 w-3.5 mr-1.5" /> Fechar
+                        </Button>
+                      )}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -151,6 +186,36 @@ const FornecedorTurnos = () => {
           </div>
         )}
       </Card>
+      <AlertDialog open={!!toClose} onOpenChange={(open) => { if (!open && !closeShift.isPending) { setToClose(null); setNota(""); } }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Fechar o turno de {toClose?.vendedor.nome || "vendedor"}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Turno aberto em {fmtDate(toClose?.aberto_em ?? null)}{toClose?.pos ? ` no ${toClose.pos.nome || toClose.pos.codigo}` : ""}.
+              Use quando o vendedor se esqueceu de o fechar. As vendas do turno ficam como estão; o vendedor terá de abrir um turno novo para vender.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <Textarea
+            placeholder="Nota (opcional)"
+            value={nota}
+            maxLength={500}
+            onChange={(e) => setNota(e.target.value)}
+          />
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={closeShift.isPending}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={closeShift.isPending}
+              onClick={(e) => { e.preventDefault(); if (toClose) closeShift.mutate(toClose); }}
+            >
+              {closeShift.isPending ? "A fechar…" : "Fechar turno"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <p className="text-xs text-muted-foreground">
+        Turnos esquecidos fecham sozinhos 5 minutos depois do fim da escala do vendedor, se não houver vendas em curso; também os pode fechar aqui.
+      </p>
       <p className="text-xs text-muted-foreground">
         Facturado = facturas (FR/FT) das vendas do turno menos notas de crédito. Recebido = parcelas pagas por Unitel Money dessas vendas.
       </p>

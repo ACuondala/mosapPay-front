@@ -18,6 +18,8 @@ export interface PosShiftSession {
   pos_code: string | null;
   pos_label: string | null;
   opened_at: string;
+  schedule_end: string | null;
+  auto_close_at: string | null;
 }
 
 export interface SellerLoginInfo {
@@ -47,6 +49,8 @@ function toSession(
     pos_code: shift.pos_code,
     pos_label: shift.pos_label,
     opened_at: shift.opened_at,
+    schedule_end: shift.schedule_end ?? null,
+    auto_close_at: shift.auto_close_at ?? null,
   };
 }
 

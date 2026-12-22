@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { getToken } from "@/integrations/api/client";
+import { getToken, realmForRole, sessionKey } from "@/integrations/api/client";
 import { authApi, type ApiUser } from "@/integrations/api/auth";
 
 export type AppRole = string;
@@ -26,6 +26,9 @@ interface AuthState {
   /** Regista na app o utilizador devolvido pelo login. */
   setSession: (user: ApiUser) => void;
   clearSession: (redirectTo?: string) => void;
+  /** Depois de mudar de página: se a área (backoffice/fornecedor/vendedor) usa
+   * outra sessão, carrega o utilizador dessa sessão. */
+  syncSession: () => void;
 }
 
 const AuthContext = createContext<AuthState>({
@@ -42,6 +45,7 @@ const AuthContext = createContext<AuthState>({
   isAdmin: false,
   setSession: () => {},
   clearSession: () => {},
+  syncSession: () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -53,32 +57,46 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const sessionUserId = useRef<string | null>(null);
   sessionUserId.current = authUser?.id ?? null;
 
-  // Restaura a sessão: com token, a API diz quem é o utilizador; um token
-  // expirado ou revogado devolve 401 e o cliente HTTP limpa-o.
-  useEffect(() => {
-    let cancelled = false;
+  // Sessão carregada (área + token): cada área tem a sua, ver client.ts.
+  const loadedKey = useRef<string | null>(null);
+
+  // Restaura a sessão da área da página: com token, a API diz quem é o
+  // utilizador; um token expirado ou revogado devolve 401 e o cliente limpa-o.
+  const load = useCallback(() => {
+    const key = sessionKey();
+    loadedKey.current = key;
 
     if (!getToken()) {
+      setAuthUser(null);
       setAuthReady(true);
       return;
     }
 
+    setAuthReady(false);
     authApi
       .me()
       .then((u) => {
-        if (!cancelled) setAuthUser(u);
+        if (loadedKey.current === key) setAuthUser(u);
       })
       .catch(() => {
-        if (!cancelled) setAuthUser(null);
+        if (loadedKey.current === key) setAuthUser(null);
       })
       .finally(() => {
-        if (!cancelled) setAuthReady(true);
+        if (loadedKey.current === key) setAuthReady(true);
       });
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const syncSession = useCallback(() => {
+    if (sessionKey() === loadedKey.current) return;
+    // Outra área, outra conta: nada da sessão anterior fica em cache.
+    queryClient.clear();
+    sessionUserId.current = null;
+    load();
+  }, [load, queryClient]);
 
   // As permissões podem mudar em /perfis: ao voltar à aplicação, relê a sessão
   // para o menu e as rotas refletirem o perfil atual.
@@ -97,6 +115,8 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // Atualizar o próprio perfil mantém a cache.
   const setSession = useCallback((u: ApiUser) => {
     if (sessionUserId.current !== u.id) queryClient.clear();
+    // O login guardou o token na área do perfil: é essa a sessão carregada.
+    loadedKey.current = sessionKey(realmForRole(u.role?.name));
     sessionUserId.current = u.id;
     setAuthUser(u);
     setAuthReady(true);
@@ -133,8 +153,9 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       isAdmin: roles.includes("admin"),
       setSession,
       clearSession,
+      syncSession,
     };
-  }, [authUser, authReady, setSession, clearSession]);
+  }, [authUser, authReady, setSession, clearSession, syncSession]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

@@ -100,4 +100,51 @@ describe("PlanoPagamento", () => {
     rerender(<PlanoPagamento venda={venda({ estado: "pago", pago: 180000, em_divida: 0 })} onPagar={vi.fn()} onCancelar={onCancelar} />);
     expect(screen.queryByRole("button", { name: "Cancelar venda" })).not.toBeInTheDocument();
   });
+
+  it("ainda pode pagar hoje: também deixa fechar e continuar noutro dia (com parcelas pagas)", () => {
+    const onContinuarDepois = vi.fn();
+    render(<PlanoPagamento venda={venda()} onPagar={vi.fn()} onContinuarDepois={onContinuarDepois} />);
+    expect(screen.getByRole("button", { name: /Pedir PIN da parcela 3/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Fechar e continuar noutro dia" }));
+    expect(onContinuarDepois).toHaveBeenCalledOnce();
+  });
+
+  it("sem parcelas pagas não há fechar para outro dia", () => {
+    render(<PlanoPagamento venda={venda({ pago: 0, estado: "pendente", parcelas_pagas: 0 })} onPagar={vi.fn()} onContinuarDepois={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Fechar e continuar noutro dia" })).not.toBeInTheDocument();
+  });
+
+  it("limite de hoje atingido: mostra FT e recibo, fecha sem cancelar e não deixa cancelar", () => {
+    const v = venda({
+      factura: { id: "ft1", numero: "FT FT6126S1N/3", erro: null },
+      documentos: [
+        { id: "ft1", tipo: "FT", numero: "FT FT6126S1N/3", data: "2026-10-12", valor: 180000, estado_agt: "enviado" },
+        { id: "rc1", tipo: "RC", numero: "RC RC6126S1N/7", data: "2026-10-12", valor: 150000, estado_agt: "enviado" },
+      ],
+    });
+    v.plano.limites_hoje = { ...v.plano.limites_hoje, valor_maximo_dia: 150000, valor_usado_hoje: 150000, valor_restante_hoje: 0 };
+    v.plano.aceita_pagamentos = false;
+    const onVerDocumento = vi.fn();
+    const onContinuarDepois = vi.fn();
+    const onCancelar = vi.fn();
+    render(
+      <PlanoPagamento
+        venda={v}
+        onPagar={vi.fn()}
+        onCancelar={onCancelar}
+        onVerDocumento={onVerDocumento}
+        onContinuarDepois={onContinuarDepois}
+      />,
+    );
+
+    expect(screen.getByText(/o produtor leva o\s+recibo/)).toBeInTheDocument();
+    expect(screen.getByText("Recibo RC RC6126S1N/7")).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: /Ver \/ imprimir/ })[1]);
+    expect(onVerDocumento).toHaveBeenCalledWith(expect.objectContaining({ id: "rc1" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Fechar e continuar noutro dia" }));
+    expect(onContinuarDepois).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "Cancelar venda" })).not.toBeInTheDocument();
+  });
 });

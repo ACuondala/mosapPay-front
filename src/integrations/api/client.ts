@@ -3,7 +3,37 @@ import type { ApiUser } from "./auth";
 export const API_URL =
   (import.meta.env.VITE_API_URL as string) ?? "http://127.0.0.1:8000/api/v1";
 
-const TOKEN_KEY = "mosap3_token";
+/**
+ * Uma sessão por área, para o backoffice, o fornecedor e o vendedor poderem
+ * estar abertos ao mesmo tempo no mesmo computador: cada área tem o seu
+ * cookie e a área é escolhida pelo endereço da página.
+ */
+export type SessionRealm = "backoffice" | "fornecedor" | "vendedor";
+
+const TOKEN_PREFIX = "mosap3_token_";
+const LEGACY_TOKEN_KEY = "mosap3_token";
+
+/** Área da conta, pelo perfil devolvido pela API. */
+export function realmForRole(role: string | null | undefined): SessionRealm {
+  if (role === "vendedor") return "vendedor";
+  if (role === "fornecedor") return "fornecedor";
+  return "backoffice";
+}
+
+/**
+ * Áreas cuja sessão a página atual usa, por ordem de preferência. O terminal
+ * de vendas é do vendedor (ou do fornecedor, se não houver vendedor); o resto
+ * do portal é do fornecedor (ou do vendedor, que lá só vê o POS).
+ */
+export function pageRealms(
+  pathname: string = window.location.pathname,
+  search: string = window.location.search,
+): SessionRealm[] {
+  if (pathname.startsWith("/fornecedor/pos/venda")) return ["vendedor", "fornecedor"];
+  const supplierLogin = pathname === "/auth" && new URLSearchParams(search).get("profile") === "fornecedor";
+  if (pathname.startsWith("/fornecedor") || supplierLogin) return ["fornecedor", "vendedor"];
+  return ["backoffice"];
+}
 
 // O token vive num cookie de sessão (sem Expires/Max-Age): é partilhado entre
 // separadores e o browser apaga-o ao fechar, obrigando a novo login. A API
@@ -25,27 +55,42 @@ function removeSessionCookie(name: string): void {
   document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Strict`;
 }
 
-// Restos de versões anteriores: token e user no localStorage, marcador da
-// sessão offline e a cache IndexedDB com hashes de passwords.
+// Restos de versões anteriores: token e user no localStorage, o cookie único
+// (antes das sessões por área), o marcador da sessão offline e a cache
+// IndexedDB com hashes de passwords.
 try {
-  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
   localStorage.removeItem("mosap3_user");
+  removeSessionCookie(LEGACY_TOKEN_KEY);
   removeSessionCookie("mosap3_offline_session");
   indexedDB?.deleteDatabase("mosap3-auth");
 } catch {
   // Armazenamento indisponível (ex.: navegação privada).
 }
 
+/** Área cuja sessão a página atual está a usar (null = nenhuma aberta). */
+export function activeRealm(): SessionRealm | null {
+  return pageRealms().find((realm) => getSessionCookie(TOKEN_PREFIX + realm)) ?? null;
+}
+
+/** Token da sessão que a página atual usa. */
 export function getToken(): string | null {
-  return getSessionCookie(TOKEN_KEY);
+  const realm = activeRealm();
+  return realm ? getSessionCookie(TOKEN_PREFIX + realm) : null;
 }
 
-export function setToken(token: string): void {
-  setSessionCookie(TOKEN_KEY, token);
+/** Identifica a sessão em uso (área + token), para saber quando muda. */
+export function sessionKey(realm: SessionRealm | null = activeRealm()): string {
+  return realm ? `${realm}:${getSessionCookie(TOKEN_PREFIX + realm) ?? ""}` : "";
 }
 
-export function clearToken(): void {
-  removeSessionCookie(TOKEN_KEY);
+export function setToken(token: string, realm: SessionRealm): void {
+  setSessionCookie(TOKEN_PREFIX + realm, token);
+}
+
+/** Termina a sessão da área em uso; as das outras áreas ficam abertas. */
+export function clearToken(realm: SessionRealm | null = activeRealm()): void {
+  if (realm) removeSessionCookie(TOKEN_PREFIX + realm);
   sessionUser = null;
 }
 
@@ -116,6 +161,7 @@ export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
+  const realm = activeRealm();
   const token = getToken();
   const isFormData = init.body instanceof FormData;
 
@@ -149,7 +195,7 @@ export async function apiFetch<T>(
     // 401 de credenciais erradas no próprio formulário de login (sem token
     // ainda) não deve arrancar a pessoa da página, só mostrar o erro.
     if (res.status === 401 && token) {
-      clearToken();
+      clearToken(realm);
       const loginPath = window.location.pathname.startsWith("/fornecedor")
         ? "/fornecedor/login"
         : "/auth";

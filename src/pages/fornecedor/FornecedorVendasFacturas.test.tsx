@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
 
 const api = vi.hoisted(() => ({ listar: vi.fn(), obter: vi.fn(), factura: vi.fn(), facturas: vi.fn(), documento: vi.fn() }));
@@ -11,7 +12,11 @@ import FornecedorVendas from "./FornecedorVendas";
 import FornecedorFacturas from "./FornecedorFacturas";
 
 const wrap = (ui: ReactNode) =>
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{ui}</QueryClientProvider>);
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{ui}</QueryClientProvider>
+    </MemoryRouter>,
+  );
 
 const meta = { current_page: 1, last_page: 1, per_page: 20, total: 1 };
 const factura = {
@@ -43,7 +48,7 @@ beforeEach(() => {
 });
 
 describe("Histórico de vendas do portal", () => {
-  it("lista as vendas da API, filtra por estado e abre a factura", async () => {
+  it("lista as vendas da API, filtra por estado e liga a factura à listagem de facturas", async () => {
     wrap(<FornecedorVendas />);
 
     expect(await screen.findByText("VND-20261216-0001")).toBeInTheDocument();
@@ -53,9 +58,11 @@ describe("Histórico de vendas do portal", () => {
     fireEvent.change(screen.getByLabelText("De"), { target: { value: "2026-12-01" } });
     await waitFor(() => expect(api.listar).toHaveBeenLastCalledWith(expect.objectContaining({ de: "2026-12-01" })));
 
-    fireEvent.click(screen.getByRole("button", { name: "FR FR6126S7785N/1" }));
-    await waitFor(() => expect(api.documento).toHaveBeenCalledWith("i1"));
-    expect(await screen.findByText("Adubo NPK")).toBeInTheDocument();
+    // A coluna Factura leva à listagem de facturas, filtrada pela venda.
+    expect(screen.getByRole("link", { name: "FR FR6126S7785N/1" })).toHaveAttribute(
+      "href",
+      "/fornecedor/facturas?search=VND-20261216-0001",
+    );
     expect(api.obter).not.toHaveBeenCalled();
   });
 });

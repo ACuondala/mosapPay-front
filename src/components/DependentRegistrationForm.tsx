@@ -54,7 +54,7 @@ const DependentRegistrationForm = ({ farmerId, options, onSuccess, editData }: D
     const birthChanged = !isEditing || form.birth_date !== initial.birth_date;
     const validation = dependentSchema.safeParse(birthChanged ? form : { ...form, birth_date: "" });
     if (!validation.success) {
-      toast.error(validation.error.errors[0].message);
+      toast.error(validation.error.issues[0].message);
       return;
     }
 

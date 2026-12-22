@@ -1,7 +1,7 @@
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AuthProvider } from "@/hooks/useAuth";
+import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { useEffect } from "react";
 import EscolasCampo from "@/pages/EscolasCampo";
 import EscolasAuditoria from "@/pages/EscolasAuditoria";
@@ -9,7 +9,7 @@ import EscolaDetalhe from "@/pages/EscolaDetalhe";
 import ProvinciaEscolas from "@/pages/ProvinciaEscolas";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useQueryClient } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
 import AppLayout from "@/components/AppLayout";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import RoleGuard from "@/components/RoleGuard";
@@ -102,6 +102,16 @@ const DataRefreshBridge = () => {
   return null;
 };
 
+/** Ao mudar de página, usa a sessão da área (backoffice, fornecedor ou vendedor). */
+const SessionAreaSync = () => {
+  const location = useLocation();
+  const { syncSession } = useAuth();
+  useEffect(() => {
+    syncSession();
+  }, [location.pathname, location.search, syncSession]);
+  return null;
+};
+
 /** Ligações antigas /agricultor/:id (singular) → /agricultores/:id. */
 const RedirectAgricultor = () => {
   const { id } = useParams();
@@ -116,6 +126,7 @@ const App = () => (
       <Toaster />
       <Sonner />
       <BrowserRouter>
+        <SessionAreaSync />
         <Routes>
           <Route path="/auth" element={<Auth />} />
           <Route path="/definir-password" element={<DefinirPassword />} />

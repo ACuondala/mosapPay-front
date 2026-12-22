@@ -39,9 +39,6 @@ export interface LimitesHoje {
   valor_maximo_dia?: number;
   valor_usado_hoje?: number;
   valor_restante_hoje?: number;
-  /** Plafond diário de compras (valor_maximo_dia): já comprado hoje e o que resta, em todos os fornecedores. */
-  compras_hoje?: number;
-  compra_restante_hoje?: number;
   dia: string;
 }
 
@@ -75,6 +72,8 @@ export interface VendaDto {
   cancelada_em?: string | null;
   motivo_cancelamento?: string | null;
   factura: { id: string | null; numero: string | null; erro: string | null; estado_agt?: string | null };
+  /** FR, ou FT e os recibos (um por dia com parcelas pagas), por ordem de emissão. */
+  documentos?: DocumentoVendaDto[];
   plano: {
     aceita_pagamentos: boolean;
     proxima_parcela: number;
@@ -84,6 +83,15 @@ export interface VendaDto {
   pagamentos: PagamentoDto[];
   itens: VendaItemDto[];
   criada_em: string | null;
+}
+
+export interface DocumentoVendaDto {
+  id: string;
+  tipo: "FT" | "FR" | "RC" | "NC" | "RG";
+  numero: string;
+  data: string;
+  valor: number;
+  estado_agt: string | null;
 }
 
 /** Produtor na pesquisa do POS (telefone já mascarado pelo servidor). */
@@ -142,6 +150,8 @@ export interface CotacaoDto {
   iva: number;
   total: number;
   saldo_disponivel: number;
+  /** Quanto o produtor pode pagar hoje desta compra; o resto fica para outros dias. */
+  pode_pagar_hoje?: number;
   itens: VendaItemDto[];
 }
 
@@ -185,14 +195,31 @@ export interface FacturaDto {
   sale_code: string;
   supplier: { name: string; nif: string; address: string | null };
   customer: { name: string; tax_id: string; country: string };
+  /** Dados do produtor impressos na factura. */
+  farmer?: { code: string | null; phone: string | null; patec: string | null };
   subtotal: number;
   vat_amount: number;
   total: number;
   payment_method: string | null;
+  /** Recibo (RC): a factura que liquida e o valor recebido. */
+  source_document?: { document_no: string; document_date: string | null; amount: number } | null;
+  /** NC: documento que credita e motivo. */
+  reference_document?: { document_no: string | null; reason: string | null } | null;
+  /** FT/FR: NC que a credita, se existir. */
+  credit_note?: string | null;
   qr_payload: string | null;
   agt_status: string | null;
   agt_error: string | null;
   lines: FacturaLinhaDto[];
+}
+
+/** Resultado de uma sincronização com a AGT. */
+export interface SincronizacaoAgtDto {
+  enviadas: number;
+  aceites: number;
+  rejeitadas: number;
+  em_processamento: number;
+  por_enviar: number;
 }
 
 /** Linha do histórico de vendas. */
@@ -251,6 +278,10 @@ export interface FacturaResumoDto {
   total: number;
   agt_status: string | null;
   agt_error: string | null;
+  /** RC: factura que liquida; NC: documento que credita. */
+  referencia?: string | null;
+  /** FT/FR: NC que a credita, se existir. */
+  nota_credito?: string | null;
   created_at: string;
 }
 
@@ -394,9 +425,33 @@ export const vendasApi = {
     return chamar(() => api.get<{ data: FacturaDto }>(`/facturas/${id}`)).then((r) => r.data);
   },
 
-  /** Fatura/recibo (FR) da venda paga. */
-  factura(vendaId: string): Promise<FacturaDto> {
-    return chamar(() => api.get<{ data: FacturaDto }>(`/vendas/${vendaId}/factura`)).then((r) => r.data);
+  /** Envia à AGT os documentos pendentes da empresa e consulta os enviados (só o fornecedor). */
+  sincronizarFacturas(): Promise<SincronizacaoAgtDto> {
+    return chamar(() => api.post<{ data: SincronizacaoAgtDto }>("/facturas/sincronizar", {})).then((r) => r.data);
+  },
+
+  /** Sincroniza um documento da empresa com a AGT e devolve-o actualizado. */
+  sincronizarFactura(id: string): Promise<FacturaDto> {
+    return chamar(() => api.post<{ data: FacturaDto }>(`/facturas/${id}/sincronizar`, {})).then((r) => r.data);
+  },
+
+  /** Nota de crédito total de uma FT/FR: repõe o stock e devolve o pago ao saldo (só o fornecedor). */
+  emitirNotaCredito(id: string, motivo: string): Promise<FacturaDto> {
+    return chamar(() => api.post<{ data: FacturaDto }>(`/facturas/${id}/nota-credito`, { motivo })).then((r) => r.data);
+  },
+
+  /** Fecha a venda em dívida sem cancelar: emite a FT e o recibo do que foi pago, para o produtor levar. */
+  continuarDepois(vendaId: string): Promise<{ venda: VendaDto; recibo: FacturaDto | null }> {
+    return chamar(() =>
+      api.post<{ venda: VendaDto; recibo: FacturaDto | null }>(`/vendas/${vendaId}/continuar-depois`, {}),
+    );
+  },
+
+  /** Documento fiscal da venda: a FR/FT, ou um documento concreto (ex.: um recibo). */
+  factura(vendaId: string, documentoId?: string): Promise<FacturaDto> {
+    return chamar(() =>
+      api.get<{ data: FacturaDto }>(`/vendas/${vendaId}/factura`, documentoId ? { documento: documentoId } : undefined),
+    ).then((r) => r.data);
   },
 };
 
@@ -451,6 +506,16 @@ export const backofficeVendasApi = {
   },
   documento(id: string): Promise<FacturaDto> {
     return chamar(() => api.get<{ data: FacturaDto }>(`/invoices/${id}`)).then((r) => r.data);
+  },
+  /** Envia os documentos pendentes à AGT e consulta o estado dos enviados. */
+  sincronizarFacturas(supplierId?: string): Promise<SincronizacaoAgtDto> {
+    return chamar(() =>
+      api.post<{ data: SincronizacaoAgtDto }>("/invoices/sincronizar", supplierId ? { supplier_id: supplierId } : {}),
+    ).then((r) => r.data);
+  },
+  /** Sincroniza um documento com a AGT e devolve-o actualizado. */
+  sincronizarFactura(id: string): Promise<FacturaDto> {
+    return chamar(() => api.post<{ data: FacturaDto }>(`/invoices/${id}/sincronizar`, {})).then((r) => r.data);
   },
   series(params: { supplier_id?: string; tipo?: string; ano?: number; estado?: string } = {}): Promise<SerieDto[]> {
     return chamar(() => api.get<{ data: SerieDto[] }>("/invoice-series", params)).then((r) => r.data);

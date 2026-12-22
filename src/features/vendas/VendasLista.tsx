@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, FileText, Loader2, Search, ShoppingCart, X } from "lucide-react";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -233,16 +234,15 @@ export function VendasLista({ modo }: { modo: "portal" | "backoffice" }) {
                       </TableCell>
                       <TableCell className="font-mono text-xs">
                         {v.factura ? (
-                          <button
-                            type="button"
+                          // Abre a listagem de facturas filtrada pela venda (FT/FR, recibos e NC).
+                          <Link
+                            to={`${backoffice ? "/mosap3pay/facturas" : "/fornecedor/facturas"}?search=${encodeURIComponent(v.codigo)}`}
                             className="text-primary underline-offset-2 hover:underline"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              verFactura(v.factura!.id);
-                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Ver os documentos da venda ${v.codigo}`}
                           >
                             {v.factura.numero}
-                          </button>
+                          </Link>
                         ) : (
                           <span className="text-muted-foreground">—</span>
                         )}

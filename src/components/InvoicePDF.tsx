@@ -1,10 +1,10 @@
 import { useRef, useState } from "react";
-import { QRCodeSVG } from "qrcode.react";
+import { AgtQrCode } from "@/components/AgtQrCode";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Printer, Download } from "lucide-react";
+import { toast } from "sonner";
 import { mosapLogo, LOGO_SIZES } from "@/config/brand";
-import { API_URL } from "@/integrations/api/client";
 
 type PrintSize = "a4" | "80mm" | "58mm";
 
@@ -13,6 +13,28 @@ const PRINT_SIZE_LABELS: Record<PrintSize, string> = {
   "80mm": "Térmico 80mm",
   "58mm": "Térmico 58mm",
 };
+
+/** Formato escolhido neste equipamento: cada posto lembra a sua impressora. */
+const PRINT_SIZE_KEY = "mosap3_print_size";
+
+function storedPrintSize(): PrintSize {
+  try {
+    const v = localStorage.getItem(PRINT_SIZE_KEY);
+    return v === "a4" || v === "80mm" || v === "58mm" ? v : "a4";
+  } catch {
+    return "a4";
+  }
+}
+
+/**
+ * Papel térmico: largura do rolo e área que a cabeça imprime (rolos de 80 mm
+ * imprimem ~72 mm, os de 58 mm ~48 mm). O conteúdo fica dentro da área
+ * imprimível para nenhum controlador (USB, Bluetooth, rede ou POS) o cortar.
+ */
+const THERMAL_PAPER = {
+  80: { printable: 72, font: 11, qr: 38 },
+  58: { printable: 48, font: 9, qr: 30 },
+} as const;
 
 interface InvoiceItem {
   product_name: string;
@@ -45,6 +67,10 @@ interface InvoiceData {
   payment_method: string;
   payment_status: string;
   items: InvoiceItem[];
+  /** Recibo (RC): a factura que liquida e o valor recebido. Sem isto, é uma factura com linhas. */
+  receipt?: { source_document_no: string; source_document_date: string | null; amount: number } | null;
+  /** Nota de crédito (NC): documento que credita e motivo. */
+  reference?: { document_no: string; reason: string | null } | null;
 }
 
 /** Rótulo do tipo de documento AGT — cabeçalho e "Nº:" da factura impressa */
@@ -190,11 +216,13 @@ function buildQRContent(data: InvoiceData, hash: string): string {
  * "load"/"error" reais das imagens, com um limite de segurança para nunca
  * bloquear a impressão indefinidamente.
  */
-function printAfterImagesLoad(printWindow: Window): void {
+function printAfterImagesLoad(printWindow: Window, beforePrint?: (w: Window) => void): void {
   let printed = false;
   const doPrint = () => {
     if (printed) return;
     printed = true;
+    beforePrint?.(printWindow);
+    printWindow.focus();
     printWindow.print();
   };
 
@@ -221,95 +249,217 @@ function printAfterImagesLoad(printWindow: Window): void {
   }, 50);
 }
 
-/** HTML compacto de talão térmico (80mm/58mm) — layout de coluna única, nada a ver com o A4. */
-function buildThermalHtml(data: InvoiceData, docLabel: string, qrImgSrc: string, widthMm: 80 | 58): string {
+/** Escapa texto vindo da API (nomes de produtos, empresas, produtores) antes de o pôr em HTML. */
+const esc = (v: unknown): string =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+
+const formatDate = (d: string) => new Date(d).toLocaleDateString("pt-AO");
+
+/** Corpo do recibo (RC) no A4: o documento liquidado e o valor recebido. */
+function ReceiptA4({ data, receipt }: { data: InvoiceData; receipt: NonNullable<InvoiceData["receipt"]> }) {
+  return (
+    <>
+      <p style={{ marginBottom: 12, fontSize: 12 }}>
+        Recebemos de <strong>{data.farmer_name}</strong> a quantia de <strong>{formatKz(data.total)}</strong>, por conta do
+        documento abaixo.
+      </p>
+      <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 15 }}>
+        <thead>
+          <tr>
+            <th style={thStyle("left")}>Documento</th>
+            <th style={thStyle("left")}>Data</th>
+            <th style={thStyle("right")}>Valor recebido</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style={tdStyle()}>{receipt.source_document_no}</td>
+            <td style={tdStyle()}>{receipt.source_document_date ? formatDate(receipt.source_document_date) : "—"}</td>
+            <td style={tdStyle("right")}>{formatKz(receipt.amount)}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 20 }}>
+        <div style={{ minWidth: 240 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", color: "#666" }}>
+            <span>IVA incluído</span>
+            <span>{formatKz(data.iva_total)}</span>
+          </div>
+          <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 8, marginTop: 4, borderTop: "2px solid #1a6b3c", fontSize: 14, fontWeight: 700, color: "#1a6b3c" }}>
+            <span>Total recebido</span>
+            <span>{formatKz(data.total)}</span>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** Linha PATEC do adquirente — igual no A4 e no talão. */
+const patecText = (data: InvoiceData): string | null =>
+  data.patec_label || (data.patec_number ? `PATEC ${data.patec_number}${data.patec_code ? ` — ${data.patec_code}` : ""}` : null);
+
+/**
+ * Estilos do talão térmico, todos dentro de `.tk` para não tocarem no resto da
+ * aplicação. Os mesmos estilos servem a pré-visualização e a impressão, por isso
+ * o que sai na impressora é o que se vê no ecrã.
+ */
+function thermalCss(widthMm: 80 | 58): string {
+  const paper = THERMAL_PAPER[widthMm];
+  const f = paper.font;
+  return `
+    .tk, .tk * { margin: 0; padding: 0; box-sizing: border-box; }
+    .tk { width: ${paper.printable}mm; margin: 0 auto; padding: 2mm 0 6mm; background: #fff; color: #000;
+      font-family: 'Courier New', monospace; font-size: ${f}px; line-height: 1.25; text-align: left; }
+    .tk-center { text-align: center; }
+    .tk-bold { font-weight: 700; }
+    .tk-logo { height: 26px; margin: 0 auto 4px; display: block; filter: grayscale(1) contrast(1.4); }
+    .tk-divider { border-top: 1px dashed #000; margin: 6px 0; }
+    .tk-item { margin: 4px 0; }
+    .tk-wrap { word-break: break-word; overflow-wrap: anywhere; }
+    .tk-row { display: flex; justify-content: space-between; gap: 4px; padding: 1px 0; }
+    .tk-row > span:last-child { text-align: right; white-space: nowrap; }
+    .tk-small { font-size: ${f - 1}px; }
+    .tk-tiny { font-size: ${f - 2}px; }
+    .tk-title { font-weight: 700; margin: 4px 0 2px; }
+    .tk-total { font-size: ${f + 2}px; font-weight: 700; }
+    .tk-qr { margin: 6px auto; text-align: center; }
+    .tk-qr svg { width: ${paper.qr}mm; height: ${paper.qr}mm; }
+    .tk-item, .tk-row, .tk-qr { break-inside: avoid; page-break-inside: avoid; }
+  `;
+}
+
+/** Talão térmico (80mm/58mm): coluna única com o mesmo conteúdo da factura A4. */
+function ThermalTicket({ data, docLabel, qrContent }: { data: InvoiceData; docLabel: string; qrContent: string }) {
   const dateFormatted = new Date(data.created_at).toLocaleString("pt-AO", {
     day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit",
   });
-  const fontBase = widthMm === 58 ? 10 : 11;
-  const qrSize = widthMm === 58 ? 100 : 130;
+  const patec = patecText(data);
 
-  const itemsHtml = data.items.map((item, i) => `
-    <div class="item">
-      <div class="item-name">${String(i + 1).padStart(5, "0")} ${item.product_name}</div>
-      <div class="item-line">
-        <span>${formatQty(Number(item.quantity))} x ${formatKz(Number(item.unit_price))}</span>
-        <span>${formatKz(Number(item.unit_price) * Number(item.quantity))}</span>
+  return (
+    <div className="tk">
+      <div className="tk-center">
+        <img className="tk-logo" src={mosapLogo} alt="MOSAP3" />
+        <div className="tk-bold tk-wrap">{data.supplier_name || "MOSAP3Pay"}</div>
+        <div>NIF: {data.supplier_nif || "—"}</div>
       </div>
-      <div class="item-line item-sub">
-        <span>Imposto ${Math.round(Number(item.iva_rate ?? 0))}% · Desc. ${formatKz(0)}</span>
-      </div>
+      <div className="tk-divider" />
+      <div className="tk-bold tk-center">{docLabel}</div>
+      <div className="tk-center tk-wrap">Nº: {data.invoice_number || data.sale_code}</div>
+      <div className="tk-center">{dateFormatted}</div>
+      {data.reference && (
+        <>
+          <div className="tk-center tk-bold tk-wrap">Referente a: {data.reference.document_no}</div>
+          {data.reference.reason && <div className="tk-center tk-wrap tk-small">Motivo: {data.reference.reason}</div>}
+        </>
+      )}
+      <div className="tk-divider" />
+      <div className="tk-title">Adquirente</div>
+      <div className="tk-wrap">{data.farmer_name}</div>
+      <div>Código: {data.farmer_code}</div>
+      {data.farmer_phone && <div>Tel: {data.farmer_phone}</div>}
+      {patec && <div className="tk-wrap">{patec}</div>}
+      {data.patec_valid_until && <div>Válido até: {new Date(data.patec_valid_until).toLocaleDateString("pt-AO")}</div>}
+      {data.parcel_size_label && <div className="tk-wrap">Parcela: {data.parcel_size_label}</div>}
+      <div className="tk-divider" />
+      {data.receipt ? (
+        <>
+          <div className="tk-title">Recebido por conta de</div>
+          <div className="tk-row"><span>Documento</span><span>{data.receipt.source_document_no}</span></div>
+          {data.receipt.source_document_date && (
+            <div className="tk-row"><span>Data</span><span>{formatDate(data.receipt.source_document_date)}</span></div>
+          )}
+          <div className="tk-divider" />
+          <div className="tk-row"><span>IVA incluído</span><span>{formatKz(data.iva_total)}</span></div>
+          <div className="tk-row tk-total"><span>Recebido</span><span>{formatKz(data.total)}</span></div>
+        </>
+      ) : (
+        <>
+      {data.items.map((item, i) => (
+        <div className="tk-item" key={i}>
+          <div className="tk-wrap">{String(i + 1).padStart(5, "0")} {item.product_name}</div>
+          <div className="tk-row tk-small">
+            <span>{formatQty(Number(item.quantity))} x {formatKz(Number(item.unit_price))}</span>
+            <span>{formatKz(Number(item.unit_price) * Number(item.quantity))}</span>
+          </div>
+          <div className="tk-tiny">Imposto {Math.round(Number(item.iva_rate ?? 0))}% · Desc. {formatKz(0)}</div>
+        </div>
+      ))}
+      <div className="tk-divider" />
+      <div className="tk-title">Imposto/IVA</div>
+      {computeIvaBreakdown(data.items).map(([rate, g]) => (
+        <div key={rate}>
+          <div className="tk-row"><span>Taxa</span><span>{rate}%</span></div>
+          <div className="tk-row"><span>Incidência</span><span>{formatKz(g.incidencia)}</span></div>
+          <div className="tk-row"><span>Valor</span><span>{formatKz(g.valor)}</span></div>
+        </div>
+      ))}
+      <div className="tk-divider" />
+      <div className="tk-title">Sumário</div>
+      <div className="tk-row"><span>Total Ilíquido</span><span>{formatKz(data.subtotal)}</span></div>
+      <div className="tk-row"><span>Desconto</span><span>{formatKz(0)}</span></div>
+      <div className="tk-row"><span>Valor Líquido</span><span>{formatKz(data.subtotal)}</span></div>
+      <div className="tk-row"><span>Imposto/IVA</span><span>{formatKz(data.iva_total)}</span></div>
+      <div className="tk-row tk-total"><span>Total</span><span>{formatKz(data.total)}</span></div>
+        </>
+      )}
+      <div className="tk-divider" />
+      <div>Método: {PAYMENT_METHOD_LABELS[data.payment_method] ?? data.payment_method}</div>
+      <div>Estado: {data.payment_status.toUpperCase()}</div>
+      {qrContent ? <div className="tk-qr"><AgtQrCode value={qrContent} size={260} /></div> : null}
+      <div className="tk-tiny tk-center">Emitido por programa validado n.º FE/375/AGT/2026|Mosap Pay</div>
+      <div className="tk-tiny tk-center">© 2026 Mosap 3</div>
     </div>
-  `).join("");
+  );
+}
 
-  const ivaBreakdown = computeIvaBreakdown(data.items);
-  const ivaBreakdownHtml = ivaBreakdown.map(([rate, g]) => `
-    <div class="totals-row"><span>Taxa</span><span>${rate}%</span></div>
-    <div class="totals-row"><span>Incidência</span><span>${formatKz(g.incidencia)}</span></div>
-    <div class="totals-row"><span>Valor</span><span>${formatKz(g.valor)}</span></div>
-  `).join("");
-
-  return `
-    <!DOCTYPE html>
+/** Documento de impressão do talão: o papel tem a largura do rolo, sem margens. */
+function thermalPrintDocument(title: string, body: string, widthMm: 80 | 58): string {
+  return `<!DOCTYPE html>
     <html>
     <head>
-      <title>${docLabel} ${data.sale_code}</title>
+      <meta charset="utf-8" />
+      <title>${esc(title)}</title>
       <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: 'Courier New', monospace; font-size: ${fontBase}px; color: #000; width: ${widthMm}mm; padding: 3mm; }
-        .center { text-align: center; }
-        .right { text-align: right; }
-        .bold { font-weight: 700; }
-        .logo { height: 28px; margin-bottom: 4px; }
-        .divider { border-top: 1px dashed #000; margin: 6px 0; }
-        .row { display: flex; justify-content: space-between; }
-        .item { margin: 4px 0; }
-        .item-name { word-break: break-word; }
-        .item-line { display: flex; justify-content: space-between; font-size: ${fontBase - 1}px; }
-        .item-sub { color: #555; font-size: ${fontBase - 2}px; }
-        .section-title { font-weight: 700; margin: 4px 0 2px; }
-        .totals-row { display: flex; justify-content: space-between; padding: 1px 0; }
-        .totals-row.total { font-size: ${fontBase + 2}px; font-weight: 700; }
-        .qr-wrap { margin: 6px auto; text-align: center; }
-        .qr-wrap img { width: ${qrSize}px; height: ${qrSize}px; }
-        .footer-text { font-size: ${fontBase - 3}px; text-align: center; color: #333; }
-        @media print { @page { size: ${widthMm}mm auto; margin: 0; } body { width: ${widthMm}mm; } }
+        html, body { margin: 0; padding: 0; width: ${widthMm}mm; background: #fff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        ${thermalCss(widthMm)}
+        /* Altura provisória; antes de imprimir passa a ser a do talão (sem papel em branco no fim). */
+        @page { size: ${widthMm}mm 297mm; margin: 0; }
       </style>
     </head>
-    <body>
-      <div class="center">
-        <img class="logo" src="${mosapLogo}" alt="MOSAP3" />
-        <div class="bold">${data.supplier_name || "MOSAP3Pay"}</div>
-        <div>NIF: ${data.supplier_nif || "—"}</div>
-      </div>
-      <div class="divider"></div>
-      <div class="bold center">${docLabel}</div>
-      <div class="center">Nº: ${data.invoice_number || data.sale_code}</div>
-      <div class="center">${dateFormatted}</div>
-      <div class="divider"></div>
-      <div>Cliente: ${data.farmer_name}</div>
-      <div>Código: ${data.farmer_code}</div>
-      <div class="divider"></div>
-      ${itemsHtml}
-      <div class="divider"></div>
-      <div class="section-title">Imposto/IVA</div>
-      ${ivaBreakdownHtml}
-      <div class="divider"></div>
-      <div class="section-title">Sumário</div>
-      <div class="totals-row"><span>Total Ilíquido</span><span>${formatKz(data.subtotal)}</span></div>
-      <div class="totals-row"><span>Desconto</span><span>${formatKz(0)}</span></div>
-      <div class="totals-row"><span>Valor Líquido</span><span>${formatKz(data.subtotal)}</span></div>
-      <div class="totals-row"><span>Imposto/IVA</span><span>${formatKz(data.iva_total)}</span></div>
-      <div class="totals-row total"><span>Total</span><span>${formatKz(data.total)}</span></div>
-      <div class="divider"></div>
-      <div>Método: ${PAYMENT_METHOD_LABELS[data.payment_method] ?? data.payment_method}</div>
-      <div>Estado: ${data.payment_status.toUpperCase()}</div>
-      ${qrImgSrc ? `<div class="qr-wrap"><img src="${qrImgSrc}" alt="QR AGT" /></div>` : ""}
-      <div class="footer-text">Emitido por programa validado n.º FE/375/AGT/2026|Mosap Pay</div>
-      <div class="footer-text">© 2026 Mosap 3</div>
-    </body>
-    </html>
-  `;
+    <body>${body}</body>
+    </html>`;
+}
+
+/**
+ * Janela onde a factura é montada e impressa. Se o navegador bloquear a
+ * janela nova (pop-ups), usa uma moldura escondida na própria página.
+ */
+function openPrintTarget(): Window | null {
+  const popup = window.open("", "_blank");
+  if (popup) return popup;
+
+  const frame = document.createElement("iframe");
+  frame.setAttribute("aria-hidden", "true");
+  Object.assign(frame.style, { position: "fixed", right: "0", bottom: "0", width: "0", height: "0", border: "0" });
+  document.body.appendChild(frame);
+  const target = frame.contentWindow;
+  if (!target) {
+    frame.remove();
+    return null;
+  }
+  target.addEventListener("afterprint", () => setTimeout(() => frame.remove(), 500));
+  return target;
+}
+
+/** Ajusta a página ao comprimento do talão, para o rolo não sair com papel em branco. */
+function fitThermalPage(w: Window, widthMm: 80 | 58): void {
+  const doc = w.document;
+  const heightPx = Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight);
+  const heightMm = Math.ceil((heightPx * 25.4) / 96) + 4;
+  const style = doc.createElement("style");
+  style.textContent = `@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }`;
+  doc.head.appendChild(style);
 }
 
 export const InvoicePDF = ({
@@ -320,68 +470,57 @@ export const InvoicePDF = ({
   qrContent: string;
 }) => {
   const invoiceRef = useRef<HTMLDivElement>(null);
-  const [printSize, setPrintSize] = useState<PrintSize>("a4");
+  const [printSize, setPrintSize] = useState<PrintSize>(storedPrintSize);
 
-  const qrImgSrc = data.invoice_id ? `${API_URL}/invoices/${data.invoice_id}/qrcode` : "";
+  const choosePrintSize = (size: PrintSize) => {
+    setPrintSize(size);
+    try {
+      localStorage.setItem(PRINT_SIZE_KEY, size);
+    } catch {
+      // Sem armazenamento local: fica só nesta sessão.
+    }
+  };
+
   const printDocLabel = DOCUMENT_TYPE_TITLE_LABELS[data.document_type ?? "FT"] ?? "Factura";
 
-  const handlePrint = () => {
-    const printWindow = window.open("", "_blank");
-    if (!printWindow) return;
+  const thermalWidth: 80 | 58 | null = printSize === "80mm" ? 80 : printSize === "58mm" ? 58 : null;
 
-    if (printSize !== "a4") {
-      printWindow.document.write(buildThermalHtml(data, printDocLabel, qrImgSrc, printSize === "80mm" ? 80 : 58));
-      printWindow.document.close();
-      printAfterImagesLoad(printWindow);
+  /** Imprime o conteúdo da pré-visualização actual, no papel escolhido. */
+  const handlePrint = () => {
+    const content = invoiceRef.current;
+    if (!content) return;
+
+    const printWindow = openPrintTarget();
+    if (!printWindow) {
+      toast.error("Não foi possível abrir a impressão. Permita janelas pop-up para este site.");
       return;
     }
 
-    const content = invoiceRef.current;
-    if (!content) return;
+    const title = `${printDocLabel} ${data.invoice_number || data.sale_code}`;
+
+    if (thermalWidth) {
+      const widthMm = thermalWidth;
+      printWindow.document.write(thermalPrintDocument(title, content.innerHTML, widthMm));
+      printWindow.document.close();
+      printAfterImagesLoad(printWindow, (w) => fitThermalPage(w, widthMm));
+      return;
+    }
 
     printWindow.document.write(`
       <!DOCTYPE html>
       <html>
       <head>
-        <title>${printDocLabel} ${data.sale_code}</title>
+        <meta charset="utf-8" />
+        <title>${esc(title)}</title>
         <style>
           * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11px; color: #1a1a1a; padding: 20mm; }
-          .invoice { max-width: 210mm; margin: 0 auto; }
-          .header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; padding-bottom: 15px; border-bottom: 2px solid #1a6b3c; }
-          .header-left img { height: 40px; margin-bottom: 6px; }
-          .header-left h1 { font-size: 18px; color: #1a6b3c; }
-          .header-left p { font-size: 10px; color: #666; }
-          .header-right { text-align: right; }
-          .header-right .doc-type { font-size: 14px; font-weight: 700; color: #1a6b3c; }
-          .header-right .doc-number { font-size: 11px; font-family: monospace; margin-top: 2px; }
-          .header-right .doc-date { font-size: 10px; color: #666; margin-top: 2px; }
-          .parties { display: flex; justify-content: space-between; margin-bottom: 20px; }
-          .party { flex: 1; padding: 10px; background: #f8f9fa; border-radius: 6px; }
-          .party:first-child { margin-right: 10px; }
-          .party h3 { font-size: 9px; text-transform: uppercase; color: #888; letter-spacing: 0.5px; margin-bottom: 4px; }
-          .party p { font-size: 11px; margin: 1px 0; }
-          .party .name { font-weight: 600; }
-          table { width: 100%; border-collapse: collapse; margin-bottom: 15px; }
-          th { background: #1a6b3c; color: white; padding: 8px 10px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; }
-          th:last-child, td:last-child { text-align: right; }
-          th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4) { text-align: right; }
-          td { padding: 7px 10px; border-bottom: 1px solid #eee; font-size: 11px; }
-          tr:nth-child(even) td { background: #fafafa; }
-          .totals { display: flex; justify-content: flex-end; margin-bottom: 20px; }
-          .totals-box { min-width: 220px; }
-          .totals-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 11px; }
-          .totals-row.total { font-size: 14px; font-weight: 700; border-top: 2px solid #1a6b3c; padding-top: 8px; margin-top: 4px; color: #1a6b3c; }
-          .footer { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 30px; padding-top: 15px; border-top: 1px solid #ddd; }
-          .qr-section { display: flex; align-items: center; gap: 12px; }
-          .qr-section svg { border: 1px solid #ddd; padding: 4px; }
-          .hash-info { font-size: 8px; color: #999; font-family: monospace; word-break: break-all; max-width: 200px; }
-          .fiscal-info { text-align: right; font-size: 9px; color: #888; }
-          .fiscal-info p { margin: 1px 0; }
-          .payment-badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; }
-          .payment-paid { background: #d4edda; color: #155724; }
-          .payment-pending { background: #fff3cd; color: #856404; }
-          @media print { body { padding: 10mm; } @page { size: A4; margin: 10mm; } }
+          html, body { background: #fff; }
+          body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11px; color: #1a1a1a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+          .invoice { width: 100%; }
+          table { width: 100%; border-collapse: collapse; }
+          tr, .qr-block { break-inside: avoid; page-break-inside: avoid; }
+          thead { display: table-header-group; }
+          @page { size: A4 portrait; margin: 12mm; }
         </style>
       </head>
       <body>${content.innerHTML}</body>
@@ -406,7 +545,7 @@ export const InvoicePDF = ({
     <div className="space-y-3">
       {/* Print/Download buttons */}
       <div className="flex gap-2 justify-end print:hidden">
-        <Select value={printSize} onValueChange={(v) => setPrintSize(v as PrintSize)}>
+        <Select value={printSize} onValueChange={(v) => choosePrintSize(v as PrintSize)}>
           <SelectTrigger className="w-[150px] h-9">
             <SelectValue />
           </SelectTrigger>
@@ -421,7 +560,20 @@ export const InvoicePDF = ({
         </Button>
       </div>
 
-      {/* Invoice preview */}
+      {/* Pré-visualização no papel escolhido — é exactamente isto que vai para a impressora */}
+      {thermalWidth ? (
+        <div className="rounded-lg border bg-muted/40 p-4 overflow-x-auto">
+          <style>{thermalCss(thermalWidth)}</style>
+          <div
+            ref={invoiceRef}
+            className="mx-auto bg-white shadow-sm"
+            style={{ width: `${thermalWidth}mm` }}
+            aria-label={`Pré-visualização em papel térmico de ${thermalWidth}mm`}
+          >
+            <ThermalTicket data={data} docLabel={docLabel} qrContent={qrContent} />
+          </div>
+        </div>
+      ) : (
       <div ref={invoiceRef} className="bg-white text-foreground rounded-lg border p-6 text-xs" style={{ fontFamily: "'Segoe UI', Arial, sans-serif", color: "#1a1a1a" }}>
         <div className="invoice">
           {/* Header */}
@@ -439,6 +591,13 @@ export const InvoicePDF = ({
               <div style={{ fontSize: 10, color: "#666", marginTop: 2 }}>{dateFormatted} às {timeFormatted}</div>
             </div>
           </div>
+
+          {data.reference && (
+            <div style={{ marginBottom: 15, padding: 10, border: "1px solid #f0c36d", background: "#fff8e6", borderRadius: 6, fontSize: 11 }}>
+              <strong>Referente a: {data.reference.document_no}</strong>
+              {data.reference.reason && <span> · Motivo: {data.reference.reason}</span>}
+            </div>
+          )}
 
           {/* Parties */}
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 20, gap: 10 }}>
@@ -458,6 +617,10 @@ export const InvoicePDF = ({
             </div>
           </div>
 
+          {data.receipt ? (
+            <ReceiptA4 data={data} receipt={data.receipt} />
+          ) : (
+          <>
           {/* Items table */}
           <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 15 }}>
             <thead>
@@ -536,6 +699,9 @@ export const InvoicePDF = ({
             </div>
           </div>
 
+          </>
+          )}
+
           {/* Payment method */}
           <div style={{ marginBottom: 15, fontSize: 11 }}>
             <span>Método: {PAYMENT_METHOD_LABELS[data.payment_method] ?? data.payment_method} • Estado: </span>
@@ -550,16 +716,8 @@ export const InvoicePDF = ({
 
           {/* Footer: QR + Hash */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginTop: 30, paddingTop: 15, borderTop: "1px solid #ddd" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              {data.invoice_id ? (
-                <img
-                  src={`${API_URL}/invoices/${data.invoice_id}/qrcode`}
-                  alt="QR Code de verificação AGT"
-                  style={{ width: 80, height: 80, border: "1px solid #ddd" }}
-                />
-              ) : (
-                <QRCodeSVG value={qrContent} size={80} level="M" />
-              )}
+            <div className="qr-block" style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              {qrContent ? <AgtQrCode value={qrContent} size={96} /> : null}
             </div>
             <div style={{ textAlign: "right", fontSize: 9, color: "#888" }}>
               <p>Emitido por programa validado n.º FE/375/AGT/2026|Mosap Pay</p>
@@ -568,6 +726,7 @@ export const InvoicePDF = ({
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import { api, clearToken, setStoredUser, setToken } from "./client";
+import { api, clearToken, realmForRole, setStoredUser, setToken } from "./client";
 
 /**
  * Endpoints de autenticação da API (/api/v1/auth/*).
@@ -124,7 +124,8 @@ export const authApi = {
       device_name: deviceName(),
       ...(area ? { area } : {}),
     });
-    setToken(res.data.access_token);
+    // Cada perfil guarda a sessão na sua área (backoffice, fornecedor, vendedor).
+    setToken(res.data.access_token, realmForRole(res.data.user.role?.name));
     setStoredUser(res.data.user);
     return res.data.user;
   },

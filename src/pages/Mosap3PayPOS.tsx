@@ -61,21 +61,22 @@ import { Ban, ShieldAlert, Send, LogOut } from "lucide-react";
 import { getErrorMessage, getStoredUser } from "@/integrations/api/client";
 import { supplierPortalApi } from "@/integrations/api/supplierPortal";
 import { toast } from "sonner";
-import {
-  InvoicePDF,
-  mergeInvoiceRecord,
-  type InvoiceData,
-} from "@/components/InvoicePDF";
+import { InvoicePDF, type InvoiceData } from "@/components/InvoicePDF";
+import { invoiceDataFromFactura } from "@/features/vendas/facturaModelo";
 import { classifyError, withRetry } from "@/lib/errorHandling";
 import { FARMER_PAGE_SIZE, shouldSearch } from "@/lib/farmerSearch";
 import {
   vendasApi,
   novaChaveParcela,
   VendaError,
+  type DocumentoVendaDto,
+  type LimitesHoje,
   type ProdutorPos,
   type VendaDto,
 } from "@/features/vendas/api";
 import { PlanoPagamento } from "@/features/vendas/PlanoPagamento";
+import { CartQtyInput } from "@/features/vendas/CartQtyInput";
+import { SaldoResumo } from "@/features/vendas/SaldoResumo";
 import { usePatecLabel } from "@/hooks/usePatecLabel";
 
 interface Farmer {
@@ -298,8 +299,8 @@ const Mosap3PayPOS = ({
   >({});
   const [patecItems, setPatecItems] = useState<PatecItemFull[]>([]);
   const [farmerBalance, setFarmerBalance] = useState<number>(0);
-  /** Plafond diário de compras do produtor (Configurações > Pagamentos), vindo da API. */
-  const [dailyLimit, setDailyLimit] = useState<{ max: number; left: number } | null>(null);
+  /** Limites de pagamento de hoje do produtor (do contexto da API). */
+  const [limitesHoje, setLimitesHoje] = useState<LimitesHoje | null>(null);
 
   // Parcela selecionada (após escolher agricultor)
 
@@ -398,7 +399,8 @@ const Mosap3PayPOS = ({
   useEffect(() => {
     if (walletStatus === "awaiting_pin" && walletSecondsLeft === 0) {
       setWalletStatus("timeout");
-      walletAbortRef.current.aborted = true;
+      // Continua a consultar: se a Unitel responder depois (falha ou pagamento),
+      // o ecrã passa a mostrar o resultado final.
       toast.error("Agricultor não confirmou o PIN da carteira Money a tempo.");
       // O pedido expira no servidor e deixa de contar para o limite diário.
       // A venda continua em aberto: pode pedir-se o PIN de novo.
@@ -763,18 +765,7 @@ const Mosap3PayPOS = ({
   const loadFarmerContext = async (f: Farmer): Promise<PatecItemFull[]> => {
     const ctx = await vendasApi.contexto(f.id);
     setFarmerBalance(ctx.produtor.saldo_disponivel);
-    const lim = ctx.produtor.limites_hoje;
-    setDailyLimit(
-      lim?.valor_maximo_dia != null && lim.compra_restante_hoje != null
-        ? { max: lim.valor_maximo_dia, left: lim.compra_restante_hoje }
-        : null,
-    );
-    if (lim?.compra_restante_hoje != null && lim.compra_restante_hoje <= 0) {
-      toast.error(
-        `Plafond diário atingido: o produtor já comprou hoje ${Number(lim.compras_hoje ?? 0).toLocaleString("pt-AO")} Kz (máximo ${Number(lim.valor_maximo_dia ?? 0).toLocaleString("pt-AO")} Kz). Pode voltar a comprar amanhã.`,
-        { duration: 8000 },
-      );
-    }
+    setLimitesHoje(ctx.produtor.limites_hoje ?? null);
     setSupplierHasSeries(ctx.pode_facturar);
     if (!ctx.pode_facturar && ctx.motivo_sem_factura) {
       toast.error(`Não é possível vender: ${ctx.motivo_sem_factura}.`);
@@ -902,7 +893,7 @@ const Mosap3PayPOS = ({
     setPatecBlock(null);
     setPatecValidity(null);
     setFarmerBalance(Number(f.saldo_final ?? 0));
-    setDailyLimit(null);
+    setLimitesHoje(null);
 
     if (isSimBlocked(f.sim_status)) {
       const r = simStatusReason(f.sim_status);
@@ -1006,6 +997,8 @@ const Mosap3PayPOS = ({
   /** Pré-popula o carrinho com todos os itens do PATEC, nas quantidades definidas. */
   const prefillCartFromPatec = (items: PatecItemFull[]) => {
     const newCart: CartItem[] = [];
+    let cartCost = 0;
+    let cutByBalance = 0;
     let missingQty = 0;
     let missingProduct = 0;
     for (const item of items) {
@@ -1020,8 +1013,19 @@ const Mosap3PayPOS = ({
         continue;
       }
       const stockCap = Math.max(0, product.stock);
-      const finalQty = Math.min(qty, stockCap);
+      let finalQty = Math.min(qty, stockCap);
+      // Nunca passa do saldo de incentivo: o que não cabe fica de fora.
+      const unitCost = product.price * (1 + product.iva_rate / 100);
+      if (unitCost > 0) {
+        const room = farmerBalance - cartCost;
+        const byBalance = Number.isInteger(qty) ? Math.floor(room / unitCost) : Math.floor((room / unitCost) * 100) / 100;
+        if (byBalance < finalQty) {
+          finalQty = Math.max(0, byBalance);
+          cutByBalance++;
+        }
+      }
       if (finalQty <= 0) continue;
+      cartCost += finalQty * unitCost;
       const existing = newCart.find((c) => c.product.id === product.id);
       if (existing) {
         existing.quantity = Math.min(existing.quantity + finalQty, stockCap);
@@ -1031,6 +1035,11 @@ const Mosap3PayPOS = ({
       }
     }
     setCart(newCart);
+    if (cutByBalance > 0) {
+      toast.warning(
+        `O saldo de incentivo não cobre todo o PATEC: ${cutByBalance} item(s) foram reduzidos ou retirados do carrinho.`,
+      );
+    }
     if (missingQty > 0) {
       toast.warning(
         `${missingQty} item(s) do PATEC sem quantidade base configurada. Contacte o administrador.`,
@@ -1093,14 +1102,6 @@ const Mosap3PayPOS = ({
     return product.max_per_farmer_per_season - purchased - inCart;
   };
 
-  /** true (e avisa) se o total passar o plafond diário de compras do produtor. */
-  const exceedsDaily = (total: number) => {
-    if (!dailyLimit || total <= dailyLimit.left + 0.009) return false;
-    toast.error(
-      `Plafond diário: hoje o produtor só pode comprar mais ${dailyLimit.left.toLocaleString("pt-AO")} Kz (máximo ${dailyLimit.max.toLocaleString("pt-AO")} Kz por dia).`,
-    );
-    return true;
-  };
 
   const addToCart = (product: Product) => {
     if (farmerBalance <= 0) {
@@ -1134,7 +1135,6 @@ const Mosap3PayPOS = ({
       toast.error("Saldo insuficiente.");
       return;
     }
-    if (exceedsDaily(currentCartTotal + itemTotal)) return;
     setCart((prev) => {
       const existing = prev.find((c) => c.product.id === product.id);
       if (existing) {
@@ -1157,7 +1157,7 @@ const Mosap3PayPOS = ({
       return prev
         .map((c) => {
           if (c.product.id !== productId) return c;
-          const newQty = c.quantity + delta;
+          const newQty = Math.round((c.quantity + delta) * 100) / 100;
           if (newQty <= 0) return c;
           if (delta > 0) {
             if (newQty > c.recommendedQty) {
@@ -1179,11 +1179,48 @@ const Mosap3PayPOS = ({
               toast.error("Saldo de incentivo insuficiente");
               return c;
             }
-            if (exceedsDaily(currentCartTotal + itemCost)) return c;
           }
           return { ...c, quantity: newQty };
         })
         .filter((c) => c.quantity > 0);
+    });
+  };
+
+  /**
+   * Quantidade escrita à mão no carrinho. Acima do permitido (PATEC, stock ou
+   * saldo) fica no máximo possível, com aviso. O servidor volta a validar tudo.
+   */
+  const setQuantity = (productId: string, requested: number) => {
+    setCart((prev) => {
+      const line = prev.find((c) => c.product.id === productId);
+      if (!line) return prev;
+
+      const unitCost = line.product.price * (1 + line.product.iva_rate / 100);
+      const othersTotal = prev.reduce(
+        (sum, c) =>
+          c.product.id === productId
+            ? sum
+            : sum + c.product.price * c.quantity * (1 + c.product.iva_rate / 100),
+        0,
+      );
+      const byBalance = unitCost > 0 ? Math.floor(((farmerBalance - othersTotal) / unitCost) * 100) / 100 : Infinity;
+      const limits = [
+        { max: line.recommendedQty, msg: `Quantidade máxima do PATEC: ${line.recommendedQty} ${line.product.unit}.` },
+        { max: Math.max(0, line.product.stock), msg: `Stock disponível: ${line.product.stock} ${line.product.unit}.` },
+        { max: byBalance, msg: "Saldo de incentivo insuficiente para essa quantidade." },
+      ];
+      const tightest = limits.reduce((a, b) => (b.max < a.max ? b : a));
+
+      let qty = requested;
+      if (qty > tightest.max) {
+        qty = tightest.max;
+        if (qty <= 0) {
+          toast.error(tightest.msg);
+          return prev;
+        }
+        toast.error(`${tightest.msg} Ficou ${String(qty).replace(".", ",")}.`);
+      }
+      return prev.map((c) => (c.product.id === productId ? { ...c, quantity: qty } : c));
     });
   };
 
@@ -1200,12 +1237,6 @@ const Mosap3PayPOS = ({
     0,
   );
   const cartTotal = cartSubtotal + cartIva;
-  const overDailyLimit = !!dailyLimit && cartTotal > dailyLimit.left + 0.009;
-  //const cartBlocked = cartBlocked || overDailyLimit;
-  const cartBlocked = overDailyLimit;
-  const dailyLimitText = dailyLimit
-    ? `Passa o plafond diário: resta ${dailyLimit.left.toLocaleString("pt-AO")} Kz de ${dailyLimit.max.toLocaleString("pt-AO")} Kz`
-    : "";
 
   // A venda é criada no servidor (POST /vendas) — ver initiateWalletPayment.
 
@@ -1468,8 +1499,11 @@ const Mosap3PayPOS = ({
     };
     // Documento fiscal real (FR emitida pela API, com o QR da AGT).
     try {
-      const fr = await vendasApi.factura(v.id);
-      setInvoiceData(mergeInvoiceRecord(info, fr));
+      // Venda paga em vários dias: o último documento é o recibo de hoje; senão, a FR.
+      const ultimo = v.documentos?.length ? v.documentos[v.documentos.length - 1] : undefined;
+      const fr = await vendasApi.factura(v.id, ultimo?.id);
+      // Modelo único: a factura do kiosk sai dos mesmos dados que no portal e no backoffice.
+      setInvoiceData({ ...invoiceDataFromFactura(fr), patec_valid_until: info.patec_valid_until });
       setInvoiceQR(fr.qr_payload ?? "");
     } catch {
       // A FR é emitida logo a seguir ao último pagamento; até lá mostra-se a venda.
@@ -1613,6 +1647,9 @@ const Mosap3PayPOS = ({
             toast.success(
               `Parcela ${r.pagamento.numero_parcela} paga. Em dívida: ${r.venda.em_divida.toLocaleString("pt-AO")} Kz.`,
             );
+            if (!r.venda.plano.aceita_pagamentos && r.venda.documentos?.some((d) => d.tipo === "FT")) {
+              toast.info("Limite de hoje atingido: factura (FT) e recibo de hoje emitidos. A venda continua noutro dia.");
+            }
             setPlanoOpen(true);
           }
           return;
@@ -1715,6 +1752,62 @@ const Mosap3PayPOS = ({
       await abandonWalletSale();
       setPlanoOpen(false);
       toast.info("Venda cancelada. Nada foi entregue nem cobrado.");
+    } finally {
+      setPlanoBusy(false);
+    }
+  };
+
+  /** Abre um documento da venda (FT, recibo ou FR) para ver e imprimir. */
+  const verDocumentoDaVenda = async (doc: DocumentoVendaDto) => {
+    const v = vendaActual;
+    if (!v) return;
+    try {
+      const f = await vendasApi.factura(v.id, doc.id);
+      setInvoiceData({ ...invoiceDataFromFactura(f), patec_valid_until: patecValidity?.endDate ?? null });
+      setInvoiceQR(f.qr_payload ?? "");
+      setShowInvoice(true);
+    } catch (e) {
+      toast.error(getErrorMessage(e));
+    }
+  };
+
+  /** Limpa o POS para atender outro produtor. Não cancela nada no servidor. */
+  const prepararNovaVenda = () => {
+    setReceiptOpen(false);
+    setPlanoOpen(false);
+    setVendaActual(null);
+    setCart([]);
+    setFarmer(null);
+    setPatecBlock(null);
+    setPatecValidity(null);
+    setFarmerSearch("");
+    setPaymentStatus("idle");
+    setInvoiceData(null);
+    setPatecItems([]);
+  };
+
+  /**
+   * Fecha sem cancelar: o servidor emite a FT e o recibo do que foi pago, e o
+   * recibo abre para imprimir (o produtor leva-o). A venda continua noutro dia.
+   */
+  const continuarVendaNoutroDia = async () => {
+    const v = vendaActual;
+    if (!v) return;
+    setPlanoBusy(true);
+    try {
+      const { venda, recibo } = await vendasApi.continuarDepois(v.id);
+      const validade = patecValidity?.endDate ?? null;
+      prepararNovaVenda();
+      if (recibo) {
+        setInvoiceData({ ...invoiceDataFromFactura(recibo), patec_valid_until: validade });
+        setInvoiceQR(recibo.qr_payload ?? "");
+        setShowInvoice(true);
+      }
+      toast.success(
+        `Venda ${venda.codigo} fica em aberto (em dívida: ${venda.em_divida.toLocaleString("pt-AO")} Kz). Entregue o recibo ao produtor.`,
+      );
+    } catch (e) {
+      toast.error(getErrorMessage(e));
     } finally {
       setPlanoBusy(false);
     }
@@ -2384,9 +2477,12 @@ const Mosap3PayPOS = ({
                       >
                         <Minus className="h-3 w-3" />
                       </button>
-                      <span className="text-xs font-bold w-5 text-center">
-                        {c.quantity}
-                      </span>
+                      <CartQtyInput
+                        value={c.quantity}
+                        unit={c.product.unit}
+                        onCommit={(q) => setQuantity(c.product.id, q)}
+                        className="border-[hsl(220,15%,25%)] bg-[hsl(220,15%,10%)] text-white"
+                      />
                       <button
                         onClick={() => updateQuantity(c.product.id, 1)}
                         className="h-6 w-6 rounded bg-[hsl(220,15%,20%)] flex items-center justify-center hover:bg-[hsl(220,15%,25%)]"
@@ -2426,15 +2522,13 @@ const Mosap3PayPOS = ({
                 {cartTotal.toLocaleString("pt-AO")} Kz
               </span>
             </div>
-            {farmer && cartTotal > farmerBalance && (
-              <p className="text-xs text-[hsl(0,70%,60%)] font-semibold text-center mt-1">
-                Saldo insuficiente
-              </p>
-            )}
-            {farmer && overDailyLimit && (
-              <p className="text-xs text-[hsl(0,70%,60%)] font-semibold text-center mt-1">
-                {dailyLimitText}
-              </p>
+            {farmer && (
+              <SaldoResumo
+                saldo={farmerBalance}
+                limites={limitesHoje}
+                total={cartTotal}
+                className="text-[hsl(220,10%,55%)]"
+              />
             )}
             {/* Doc type */}
             <div className="grid grid-cols-2 gap-2">
@@ -2484,7 +2578,7 @@ const Mosap3PayPOS = ({
                 !farmer ||
                 processing ||
                 farmerBalance <= 0 ||
-                cartBlocked ||
+                cartTotal > farmerBalance ||
                 isSimBlocked(farmer?.sim_status) ||
                 !!patecBlock ||
                 supplierHasSeries === false
@@ -2575,11 +2669,6 @@ const Mosap3PayPOS = ({
                   Saldo insuficiente
                 </p>
               )}
-              {overDailyLimit && (
-                <p className="text-xs text-[hsl(0,70%,60%)] font-semibold text-center">
-                  {dailyLimitText}
-                </p>
-              )}
 
               {patecBlock && (
                 <Alert variant="destructive" className="mt-3">
@@ -2614,8 +2703,7 @@ const Mosap3PayPOS = ({
                   otpSending ||
                   !!patecBlock ||
                   !farmer?.phone ||
-                  farmerBalance <= 0 ||
-                  cartBlocked
+                  farmerBalance <= 0
                 }
                 className="bg-[hsl(45,70%,40%)] text-[hsl(220,20%,10%)] hover:bg-[hsl(45,75%,45%)]"
               >
@@ -2688,7 +2776,7 @@ const Mosap3PayPOS = ({
         <Dialog open={showInvoice} onOpenChange={setShowInvoice}>
           <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
             <DialogHeader>
-              <DialogTitle>Factura / Recibo</DialogTitle>
+              <DialogTitle>{invoiceData?.document_type === "RC" ? "Recibo" : invoiceData?.document_type === "FT" ? "Factura" : "Factura / Recibo"}</DialogTitle>
             </DialogHeader>
             {invoiceData && (
               <InvoicePDF data={invoiceData} qrContent={invoiceQR} />
@@ -2707,6 +2795,8 @@ const Mosap3PayPOS = ({
                 venda={vendaActual}
                 onPagar={pagarProximaParcela}
                 onCancelar={cancelarVendaAberta}
+                onVerDocumento={verDocumentoDaVenda}
+                onContinuarDepois={continuarVendaNoutroDia}
                 onVerificar={() => verificarPedidoEmCurso(false)}
                 aVerificar={planoVerificando}
                 aProcessar={planoBusy}
@@ -2789,6 +2879,9 @@ const Mosap3PayPOS = ({
                 <Alert variant="destructive">
                   <AlertTriangle className="h-4 w-4" />
                   <AlertTitle>Tempo esgotado</AlertTitle>
+                  <AlertDescription>
+                    A aguardar a resposta final da Unitel Money: se o pagamento falhar ou for concluído, aparece aqui.
+                  </AlertDescription>
                 </Alert>
               )}
             </div>
@@ -3512,9 +3605,12 @@ const Mosap3PayPOS = ({
                           >
                             <Minus className="h-3 w-3" />
                           </Button>
-                          <span className="text-xs font-bold w-6 text-center">
-                            {c.quantity}
-                          </span>
+                          <CartQtyInput
+                            value={c.quantity}
+                            unit={c.product.unit}
+                            onCommit={(q) => setQuantity(c.product.id, q)}
+                            className="border-input bg-background"
+                          />
                           <Button
                             variant="outline"
                             size="sm"
@@ -3549,15 +3645,13 @@ const Mosap3PayPOS = ({
                         <span>Total</span>
                         <span>{cartTotal.toLocaleString("pt-AO")} Kz</span>
                       </div>
-                      {farmer && cartTotal > farmerBalance && (
-                        <p className="text-xs text-destructive font-semibold text-center mt-1">
-                          Saldo insuficiente
-                        </p>
-                      )}
-                      {farmer && overDailyLimit && (
-                        <p className="text-xs text-destructive font-semibold text-center mt-1">
-                          {dailyLimitText}
-                        </p>
+                      {farmer && (
+                        <SaldoResumo
+                          saldo={farmerBalance}
+                          limites={limitesHoje}
+                          total={cartTotal}
+                          className="text-muted-foreground pt-1"
+                        />
                       )}
                     </div>
                     <Button
@@ -3567,7 +3661,7 @@ const Mosap3PayPOS = ({
                         !farmer ||
                         cart.length === 0 ||
                         farmerBalance <= 0 ||
-                        cartBlocked ||
+                        cartTotal > farmerBalance ||
                         isSimBlocked(farmer?.sim_status) ||
                         !!patecBlock ||
                         supplierHasSeries === false
@@ -3969,6 +4063,8 @@ const Mosap3PayPOS = ({
                 venda={vendaActual}
                 onPagar={pagarProximaParcela}
                 onCancelar={cancelarVendaAberta}
+                onVerDocumento={verDocumentoDaVenda}
+                onContinuarDepois={continuarVendaNoutroDia}
                 onVerificar={() => verificarPedidoEmCurso(false)}
                 aVerificar={planoVerificando}
                 aProcessar={planoBusy}
@@ -4162,7 +4258,7 @@ const Mosap3PayPOS = ({
       <Dialog open={showInvoice} onOpenChange={setShowInvoice}>
         <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Factura / Recibo</DialogTitle>
+            <DialogTitle>{invoiceData?.document_type === "RC" ? "Recibo" : invoiceData?.document_type === "FT" ? "Factura" : "Factura / Recibo"}</DialogTitle>
           </DialogHeader>
           {invoiceData && (
             <InvoicePDF data={invoiceData} qrContent={invoiceQR} />

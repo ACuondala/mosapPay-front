@@ -1,12 +1,15 @@
-import { useState, useCallback } from "react";
-import { useOutletContext } from "react-router-dom";
+import { useState, useCallback, useEffect } from "react";
+import { Navigate, useOutletContext } from "react-router-dom";
+import { toast } from "sonner";
 import Mosap3PayPOS from "@/pages/Mosap3PayPOS";
 import ShiftGate from "@/components/fornecedor/ShiftGate";
 import type { PosShiftSession } from "@/hooks/usePosShift";
 
 /**
- * POS do portal (ecrã e kiosk originais). Tudo o que é dado e regra vem da
- * API: produtores, PATEC, carrinho, código SMS, venda, parcelas e factura.
+ * Kiosk de venda do vendedor (sempre em kiosk, com o turno aberto). Tudo o
+ * que é dado e regra vem da API: produtores, PATEC, carrinho, código SMS,
+ * venda, parcelas e factura. A conta do fornecedor não vende (a API recusa):
+ * é reencaminhada para os terminais POS.
  */
 const FornecedorPOSVenda = () => {
   const { supplier, isSeller } = useOutletContext<{
@@ -19,13 +22,17 @@ const FornecedorPOSVenda = () => {
   // bloquear o fecho do turno a meio de uma venda e para não fechar
   // automaticamente ao detectar a aba/browser a fechar.
   const [saleInProgress, setSaleInProgress] = useState(false);
+  useEffect(() => {
+    if (supplier?.id && !isSeller) {
+      toast.info("A conta do fornecedor não vende. As vendas são feitas pelos vendedores, no kiosk.");
+    }
+  }, [supplier?.id, isSeller]);
+
   if (!supplier?.id) return null;
 
-  // O dono não é um "vendedor" registado (sem turno associável) — vende
-  // directamente, sem passar pelo controlo de turno. Só vendedores reais
-  // (supplier_sellers) têm o turno como ciclo de vida da sua sessão.
+  // Só vendedores (com turno) vendem; o fornecedor gere os terminais.
   if (!isSeller) {
-    return <Mosap3PayPOS forcedSupplierId={supplier.id} />;
+    return <Navigate to="/fornecedor/pos" replace />;
   }
 
   return (

@@ -162,7 +162,7 @@ describe("useAuth", () => {
   });
 
   it("com token restaura a sessão a partir de /auth/me", async () => {
-    setToken("1|abc");
+    setToken("1|abc", "backoffice");
     fetchMock.mockReturnValueOnce(jsonResponse(200, { data: apiUser("tecnico_extensionista") }));
 
     const { result } = renderHook(() => useAuth(), { wrapper });

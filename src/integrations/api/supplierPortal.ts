@@ -271,7 +271,7 @@ export const supplierPortalApi = {
     return res.ok ? res.blob() : null;
   },
 
-  shifts(params: { status?: "aberto" | "fechado"; page?: number; per_page?: number }): Promise<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }> {
+  shifts(params: { status?: "aberto" | "fechado"; store_id?: string; seller_id?: string; page?: number; per_page?: number }): Promise<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }> {
     return api.get<PaginatedResponse<PortalShift> & { summary: PortalShiftSummary }>(`${base}/turnos`, { ...params });
   },
 

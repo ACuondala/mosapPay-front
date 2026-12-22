@@ -39,15 +39,25 @@ type Filtro = "aberto" | "fechado" | "all";
  */
 const FornecedorTurnos = () => {
   const [page, setPage] = useState(1);
-  const [statusFilter, setStatusFilter] = useState<Filtro>("aberto");
+  const [statusFilter, setStatusFilter] = useState<Filtro>("all");
+  const [storeFilter, setStoreFilter] = useState<string>("all");
+  const [sellerFilter, setSellerFilter] = useState<string>("all");
+
+  // Lojas e vendedores para os filtros (histórico de turnos de uma loja).
+  const storesQuery = useQuery({ queryKey: ["supplier-portal", "stores"], queryFn: supplierPortalApi.stores, staleTime: 60_000 });
+  const sellersQuery = useQuery({ queryKey: ["supplier-portal", "sellers"], queryFn: supplierPortalApi.sellers, staleTime: 60_000 });
+  const stores = storesQuery.data ?? [];
+  const sellers = (sellersQuery.data ?? []).filter((v) => storeFilter === "all" || v.store?.id === storeFilter);
 
   const query = useQuery({
-    queryKey: ["supplier-portal", "turnos", statusFilter, page],
+    queryKey: ["supplier-portal", "turnos", statusFilter, storeFilter, sellerFilter, page],
     placeholderData: keepPreviousData,
     // Turnos abertos mudam a cada venda: actualiza sozinho.
-    refetchInterval: statusFilter === "aberto" ? 30_000 : false,
+    refetchInterval: statusFilter === "fechado" ? false : 30_000,
     queryFn: () => supplierPortalApi.shifts({
       status: statusFilter === "all" ? undefined : statusFilter,
+      store_id: storeFilter === "all" ? undefined : storeFilter,
+      seller_id: sellerFilter === "all" ? undefined : sellerFilter,
       page,
       per_page: PAGE_SIZE,
     }),
@@ -86,13 +96,34 @@ const FornecedorTurnos = () => {
         description="Turnos dos vendedores nos terminais POS e o que foi facturado em cada um."
         icon={Clock}
         actions={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <Select
+              value={storeFilter}
+              onValueChange={(v) => {
+                setStoreFilter(v);
+                setSellerFilter("all");
+                setPage(1);
+              }}
+            >
+              <SelectTrigger className="w-full sm:w-48" aria-label="Loja"><SelectValue placeholder="Loja" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todas as lojas</SelectItem>
+                {stores.map((st) => <SelectItem key={st.id} value={st.id}>{st.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Select value={sellerFilter} onValueChange={(v) => { setSellerFilter(v); setPage(1); }}>
+              <SelectTrigger className="w-full sm:w-48" aria-label="Vendedor"><SelectValue placeholder="Vendedor" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todos os vendedores</SelectItem>
+                {sellers.map((v) => <SelectItem key={v.user_id} value={v.user_id}>{v.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
             <Select value={statusFilter} onValueChange={(v) => { setStatusFilter(v as Filtro); setPage(1); }}>
               <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Estado do turno" /></SelectTrigger>
               <SelectContent>
+                <SelectItem value="all">Todos os turnos</SelectItem>
                 <SelectItem value="aberto">Abertos</SelectItem>
                 <SelectItem value="fechado">Fechados</SelectItem>
-                <SelectItem value="all">Todos os turnos</SelectItem>
               </SelectContent>
             </Select>
             <Button variant="outline" size="icon" onClick={() => query.refetch()} disabled={query.isFetching} aria-label="Actualizar">
@@ -118,7 +149,9 @@ const FornecedorTurnos = () => {
           <div className="p-8 text-center text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin inline mr-2" />A carregar…</div>
         ) : list.length === 0 ? (
           <div className="p-8 text-center text-muted-foreground">
-            {statusFilter === "aberto" ? "Nenhum turno aberto neste momento." : statusFilter === "all" ? "Sem turnos registados ainda." : "Nenhum turno fechado."}
+            {storeFilter !== "all" || sellerFilter !== "all"
+              ? "Nenhum turno para os filtros escolhidos."
+              : statusFilter === "aberto" ? "Nenhum turno aberto neste momento." : statusFilter === "all" ? "Sem turnos registados ainda." : "Nenhum turno fechado."}
           </div>
         ) : (
           <div className="overflow-x-auto">

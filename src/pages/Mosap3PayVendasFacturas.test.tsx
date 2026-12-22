@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
 
 const bo = vi.hoisted(() => ({ listar: vi.fn(), obter: vi.fn(), facturas: vi.fn(), documento: vi.fn(), series: vi.fn() }));
@@ -20,7 +21,11 @@ import Mosap3PayFacturas from "./Mosap3PayFacturas";
 import Mosap3PayConfiguracoes from "./Mosap3PayConfiguracoes";
 
 const wrap = (ui: ReactNode) =>
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{ui}</QueryClientProvider>);
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{ui}</QueryClientProvider>
+    </MemoryRouter>,
+  );
 const meta = { current_page: 1, last_page: 1, per_page: 20, total: 1 };
 
 beforeEach(() => {

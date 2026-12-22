@@ -1,9 +1,9 @@
-import { AlertTriangle, CalendarClock, CheckCircle2, Loader2, RefreshCw, Smartphone, XCircle } from "lucide-react";
+import { AlertTriangle, CalendarClock, CheckCircle2, FileText, Loader2, RefreshCw, Smartphone, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { formatKz } from "@/lib/numberFormat";
 import { cn } from "@/lib/utils";
-import type { EstadoPagamento, VendaDto } from "./api";
+import type { DocumentoVendaDto, EstadoPagamento, VendaDto } from "./api";
 import { EstadoVendaBadge } from "./EstadoVendaBadge";
 
 interface Props {
@@ -14,10 +14,22 @@ interface Props {
   onCancelar?: () => void;
   /** Consulta já o estado do pedido de PIN em curso (o servidor pergunta à Unitel). */
   onVerificar?: () => void;
+  /** Abre um documento da venda (FT, RC, FR) para ver e imprimir. */
+  onVerDocumento?: (doc: DocumentoVendaDto) => void;
+  /** Fecha sem cancelar: emite a FT e o recibo do que foi pago; a venda continua noutro dia. */
+  onContinuarDepois?: () => void;
   aVerificar?: boolean;
   aProcessar?: boolean;
   className?: string;
 }
+
+const TITULO_DOCUMENTO: Record<string, string> = {
+  FT: "Factura",
+  FR: "Factura/Recibo",
+  RC: "Recibo",
+  NC: "Nota de Crédito",
+  RG: "Recibo",
+};
 
 const ROTULO_PAGAMENTO: Record<EstadoPagamento, string> = {
   pendente: "A enviar",
@@ -37,7 +49,7 @@ function diasAte(iso: string | null): number | null {
  * restam hoje e histórico. As regras (valor por transacção, transacções e
  * valor por dia, prazo) vêm do servidor; aqui só se mostram.
  */
-export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerificar, aProcessar, className }: Props) {
+export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, onVerDocumento, onContinuarDepois, aVerificar, aProcessar, className }: Props) {
   const { plano } = venda;
   const limites = plano.limites_hoje;
   const percentagem = venda.total > 0 ? Math.round((venda.pago / venda.total) * 100) : 0;
@@ -47,6 +59,10 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerif
   const valorRestanteHoje = limites.valor_restante_hoje;
   const podePagarHoje = plano.aceita_pagamentos && !plano.pedido_em_curso;
   const pedido = plano.pedido_em_curso;
+  const documentos = venda.documentos ?? [];
+  const temFt = documentos.some((d) => d.tipo === "FT");
+  // Com parcelas pagas e sem pedido em curso, pode fechar e continuar noutro dia.
+  const continuaNoutroDia = aberta && !pedido && venda.pago > 0;
   const pedidoSemResposta = !!pedido?.expira_em && new Date(pedido.expira_em).getTime() <= Date.now();
   const horaLimite = pedido?.expira_em
     ? new Date(pedido.expira_em).toLocaleTimeString("pt-AO", { hour: "2-digit", minute: "2-digit" })
@@ -101,7 +117,7 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerif
         <div className="space-y-3 rounded-md border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span>
-              Transacções hoje:{" "}
+              Parcelas pagas hoje:{" "}
               <strong className="tabular-nums">
                 {limites.usadas_hoje} de {limites.max_transaccoes_dia}
               </strong>
@@ -142,13 +158,33 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerif
               Pedir PIN da parcela {venda.parcelas_pagas + 1}: {formatKz(plano.proxima_parcela)}
             </Button>
           ) : (
-            <p className="text-sm text-muted-foreground">
-              {limites.restantes_hoje <= 0
-                ? `O produtor já fez ${limites.max_transaccoes_dia} transacções hoje. Pode continuar a pagar amanhã.`
-                : valorRestanteHoje !== undefined && valorRestanteHoje <= 0
-                  ? "O produtor atingiu o valor máximo de pagamentos de hoje. Pode continuar a pagar amanhã."
-                  : "Não é possível pedir uma parcela agora."}
-            </p>
+            <div className="space-y-2">
+              <p className="text-sm text-muted-foreground">
+                {limites.restantes_hoje <= 0
+                  ? `O produtor já pagou ${limites.max_transaccoes_dia} parcelas hoje. Pode continuar a pagar amanhã.`
+                  : valorRestanteHoje !== undefined && valorRestanteHoje <= 0
+                    ? "O produtor atingiu o valor máximo de pagamentos de hoje. Pode continuar a pagar amanhã."
+                    : "Não é possível pedir uma parcela agora."}
+              </p>
+            </div>
+          )}
+
+          {continuaNoutroDia && onContinuarDepois && (
+            <div className="space-y-2 border-t pt-3">
+              <p className="text-xs text-muted-foreground">
+                A venda não é cancelada: emite-se a factura (FT){temFt ? "" : " e"} o recibo do que foi pago, e o produtor leva o
+                recibo. Continua a pagar noutro dia.
+              </p>
+              <Button
+                className="w-full"
+                variant={podePagarHoje ? "outline" : "default"}
+                onClick={onContinuarDepois}
+                disabled={aProcessar}
+              >
+                {aProcessar ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <FileText className="mr-2 h-4 w-4" />}
+                Fechar e continuar noutro dia
+              </Button>
+            </div>
           )}
 
           <p className="text-xs text-muted-foreground">
@@ -193,6 +229,31 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerif
         </div>
       )}
 
+      {documentos.length > 0 && (
+        <div>
+          <h4 className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Documentos</h4>
+          <ul className="divide-y rounded-md border text-sm">
+            {documentos.map((d) => (
+              <li key={d.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                <span className="min-w-0">
+                  <span className="block truncate font-medium">
+                    {TITULO_DOCUMENTO[d.tipo] ?? d.tipo} {d.numero}
+                  </span>
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {new Date(d.data).toLocaleDateString("pt-AO")} · {formatKz(d.valor)}
+                  </span>
+                </span>
+                {onVerDocumento && (
+                  <Button variant="outline" size="sm" onClick={() => onVerDocumento(d)}>
+                    <FileText className="mr-1 h-3.5 w-3.5" /> Ver / imprimir
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {venda.factura.erro && (
         <p className="text-xs text-amber-700 dark:text-amber-300">
           Documento fiscal pendente: {venda.factura.erro}. Será reenviado automaticamente.
@@ -204,7 +265,7 @@ export function PlanoPagamento({ venda, onPagar, onCancelar, onVerificar, aVerif
           Factura: {venda.factura.numero ?? "a emitir"}
           {venda.produtos_entregues && " · Produtos entregues"}
         </span>
-        {onCancelar && aberta && !plano.pedido_em_curso && (
+        {onCancelar && aberta && !plano.pedido_em_curso && !temFt && (
           <Button variant="ghost" size="sm" onClick={onCancelar} disabled={aProcessar}>
             Cancelar venda
           </Button>
